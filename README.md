@@ -159,9 +159,10 @@ common = [
 
 Each element follows the rules of a single `to`: the same folders, the same refusal of
 anything that is not under its folder, and Windows-only folders only in the `windows`
-list. A directory is linked file by file at every place. An empty array, or the same place
-listed twice (`"x"` and `"{home}/x"` are the same place), is refused when the manifest is
-read. The deepest entry still decides: a file is placed at all the places of the deepest
+list. A directory is linked file by file at every place. An empty array, or the same
+place written twice (`"x"`, `"./x"` and `"{home}/x"` are the same place), is refused when
+the manifest is read. Places that only turn out to be the same on disk, such as a
+`{documents}/x` and a `Documents/x` when Documents has been moved, are caught when linking. The deepest entry still decides: a file is placed at all the places of the deepest
 entry that contains it and nowhere else, so with `common = ["conf", { path = "conf/deep",
 to = ["a/deep", "b/deep"] }]` the files under `conf/deep` go to `~/a/deep` and `~/b/deep`
 and not to `~/conf/deep`. The check that two entries must not put files at the same place

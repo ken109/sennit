@@ -332,7 +332,7 @@ impl Manifest {
                         t.path
                     );
                 }
-                let mut seen: Vec<PathBuf> = Vec::new();
+                let mut seen: Vec<(&str, PathBuf)> = Vec::new();
                 for to in tos {
                     checked_folder(&format!("link `{}`", t.path), to)?;
                     let (folder, rest) = split_to(to);
@@ -376,12 +376,20 @@ impl Manifest {
                     } else {
                         paths.push(("link destination", rest));
                     }
-                    // `{home}/x` と `x` は同じ場所。同じ場所へ 2 度置こうとしている
-                    let place = default_place(to);
-                    if seen.contains(&place) {
+                    // 書いた文字列が同じ場所(`{home}/x`、`x`、`./x`)を 2 度並べていないか。
+                    // 実際の場所が重なるもの(Documents が移してある `{documents}/x` と
+                    // `Documents/x` など)は、ここでは分からない。plan の衝突検査に任せる
+                    let key = (
+                        folder.unwrap_or("home"),
+                        Path::new(rest)
+                            .components()
+                            .filter(|c| !matches!(c, std::path::Component::CurDir))
+                            .collect::<PathBuf>(),
+                    );
+                    if seen.contains(&key) {
                         bail!("link `{}` lists the place `{to}` more than once", t.path);
                     }
-                    seen.push(place);
+                    seen.push(key);
                 }
             }
         }

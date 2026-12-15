@@ -211,6 +211,13 @@ impl Plan {
             .iter()
             .find(|e| crate::platform::same_path(&e.dest, &dest))
         {
+            if other.rel == rel {
+                anyhow::bail!(
+                    "`{}` is placed at {} more than once; list the place once in `to`",
+                    rel.display(),
+                    dest.display()
+                );
+            }
             anyhow::bail!(
                 "`{}` and `{}` are both placed at {}",
                 other.rel.display(),
