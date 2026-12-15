@@ -1074,8 +1074,8 @@ mod tests {
                 PathBuf::from("/h/.other/skills/x/SKILL.md"),
             ]
         );
-        // 祖先の symlink の判断に使う根は、置き先ごとに 1 つ
-        assert_eq!(m.tops(&dirs).unwrap().len(), 4);
+        // 祖先の symlink の判断に使う根は、置き先ごとに 1 つ（conf の 1 つと、conf/skills の 2 つ）
+        assert_eq!(m.tops(&dirs).unwrap().len(), 3);
     }
 
     /// 配列の各要素も、文字列の `to` と同じ検査を受ける。
