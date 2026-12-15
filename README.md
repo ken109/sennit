@@ -147,6 +147,31 @@ not pruned. `to` must name something under its folder: `{home}`, `.` or `{appdat
 and `{appdata}herdr` without the `/`, are refused. sennit 0.21 and earlier refuse a
 manifest that uses the table form.
 
+`to` can also be an array, to place the same path at several places:
+
+```toml
+[link]
+common = [
+    { path = "editorconfig", to = [".editorconfig", "work/.editorconfig"] },
+    { path = "snippets", to = [".config/a/snippets", ".config/b/snippets"] },
+]
+```
+
+Each element follows the rules of a single `to`: the same folders, the same refusal of
+anything that is not under its folder, and Windows-only folders only in the `windows`
+list. A directory is linked file by file at every place. An empty array, or the same place
+listed twice (`"x"` and `"{home}/x"` are the same place), is refused when the manifest is
+read. The deepest entry still decides: a file is placed at all the places of the deepest
+entry that contains it and nowhere else, so with `common = ["conf", { path = "conf/deep",
+to = ["a/deep", "b/deep"] }]` the files under `conf/deep` go to `~/a/deep` and `~/b/deep`
+and not to `~/conf/deep`. The check that two entries must not put files at the same place
+applies to each place on its own: if any one place of an array is also used by another entry,
+apply is refused before anything is linked. The state records every place; dropping one
+from the array prunes just that link, and `diff`, `list` and `--dry-run` show each place on
+its own line (`diff` and `apply` add `-> place` to the path when it has more than one).
+sennit 0.24 and earlier refuse a manifest that uses an array here, and read a state that
+records more than one place for a path as a corrupt one.
+
 `packages.toml` sits beside `sennit.toml` and is required by `check`, `verify`, `audit`
 and `sync`; `apply` does not read it. What was linked is recorded in
 `<home>/.local/state/sennit/state.json`, which follows `--home`.
