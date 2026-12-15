@@ -3067,6 +3067,30 @@ common = [{ path = "shared/skills", to = ".b/skills" }]
     assert!(list.contains("1 link(s), 0 need change"), "{list}");
 }
 
+/// The prune line names the place when the path has several.
+#[test]
+fn the_prune_line_names_the_place_of_a_list() {
+    let r = Repo::new("placed-several-prune-line");
+    r.write("shared/AGENTS.md", "rules\n");
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/AGENTS.md", to = [".a/AGENTS.md", ".b/AGENTS.md"] }]
+"#,
+    );
+    ok(&r.run(&["apply"]));
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/AGENTS.md", to = ".a/AGENTS.md" }]
+"#,
+    );
+    let out = ok(&r.run(&["apply", "--dry-run"]));
+    let line = out.lines().find(|l| l.contains("prune")).expect(&out);
+    assert!(line.contains("AGENTS.md -> "), "{line}");
+    assert!(line.contains(".b"), "{line}");
+}
+
 /// A place in the array that another entry also uses is refused before anything is linked.
 #[test]
 fn a_place_in_a_list_taken_by_another_entry_is_refused() {

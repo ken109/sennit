@@ -797,15 +797,22 @@ fn apply(
         if now_resolved.iter().any(|r| platform::same_path(r, &was)) {
             continue;
         }
+        // 置き先が複数あるパスは、どの置き先かも出す
+        let shown = if previous.placed_at(home, rel).len() > 1
+            || plan.entries.iter().any(|e| &e.rel == rel)
+        {
+            format!("{} -> {}", rel.display(), dest.display())
+        } else {
+            rel.display().to_string()
+        };
         if !plan::link_into_repo(root, dest) {
             println!(
                 "  {:>8}  {}  (points outside the repository; left alone)",
-                "keep",
-                rel.display()
+                "keep", shown
             );
             continue;
         }
-        println!("  {:>8}  {}", "prune", rel.display());
+        println!("  {:>8}  {}", "prune", shown);
         pruned += 1;
         if !dry_run {
             platform::remove_link(dest)

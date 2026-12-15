@@ -172,7 +172,8 @@ place on disk because a symlink above one of them leads to the other (`~/.b/skil
 link to `~/.a/skills`): the first link would already be the second, so `apply` names both and
 asks you to drop one or remove the symlink. The state records every place; dropping one
 from the array prunes just that link, and `diff`, `list` and `--dry-run` show each place on
-its own line (`diff` and `apply` add `-> place` to the path when it has more than one). A link is not pruned if,
+its own line (`diff`, `apply` and its `prune` and `keep` lines add `-> place` to the path
+when it has more than one place, now or in the last apply). A link is not pruned if,
 through such a symlink, it is the same file as one this run places, which also keeps a
 `to` that moves between two names of the same place from removing what it just linked.
 sennit 0.24 and earlier refuse a manifest that uses an array here, and read a state that
