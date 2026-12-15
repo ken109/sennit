@@ -3008,6 +3008,7 @@ fn places_that_are_one_directory_through_a_symlink_are_refused() {
     let r = Repo::new("placed-several-alias");
     r.write("shared/skills/x/SKILL.md", "x\n");
     std::fs::create_dir_all(r.home_path(".a/skills")).unwrap();
+    std::fs::create_dir_all(r.home_path(".b")).unwrap();
     symlink(r.home_path(".a/skills"), r.home_path(".b/skills"));
     r.manifest(
         r#"
