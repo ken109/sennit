@@ -152,14 +152,16 @@ pub struct Target {
     /// リポジトリ内のパス
     pub path: String,
     /// 配置先。$HOME からの相対か、`{appdata}/herdr` のように既知のフォルダから。
-    pub to: Option<String>,
+    /// 配列なら、そのすべての場所に置く。空の配列は読み込みで断る。
+    pub to: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetTable {
     pub path: String,
-    pub to: String,
+    #[serde(deserialize_with = "crate::de::string_or_list")]
+    pub to: Vec<String>,
 }
 
 impl crate::de::ShortOrTable for Target {
@@ -227,7 +229,7 @@ pub fn split_to(to: &str) -> (Option<&str>, &str) {
     (None, to)
 }
 
-/// 配置先。dest = base.join(under)
+/// 配置先 1 か所。dest = base.join(under)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub base: PathBuf,
@@ -323,48 +325,63 @@ impl Manifest {
         ] {
             for t in items {
                 paths.push(("link", &t.path));
-                let Some(to) = &t.to else { continue };
-                checked_folder(&format!("link `{}`", t.path), to)?;
-                let (folder, rest) = split_to(to);
-                // 配置先が $HOME やフォルダそのものだと、ファイル 1 つを置くために
-                // その中身ごと退避・削除してしまう(`to = "{home}"`)。空は下の
-                // パスの検査が断る
-                if !to.is_empty()
-                    && !Path::new(rest)
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::Normal(_)))
-                {
+                let Some(tos) = &t.to else { continue };
+                if tos.is_empty() {
                     bail!(
-                        "link `{}` is placed at `{to}`, which is the folder itself; \
-                         sennit would replace everything in it. Name a path under it",
+                        "link `{}` has an empty `to`; name at least one place",
                         t.path
                     );
                 }
-                if let Some(f) = folder {
-                    if !crate::platform::KNOWN_FOLDERS.contains(&f) {
+                let mut seen: Vec<PathBuf> = Vec::new();
+                for to in tos {
+                    checked_folder(&format!("link `{}`", t.path), to)?;
+                    let (folder, rest) = split_to(to);
+                    // 配置先が $HOME やフォルダそのものだと、ファイル 1 つを置くために
+                    // その中身ごと退避・削除してしまう(`to = "{home}"`)。空は下の
+                    // パスの検査が断る
+                    if !to.is_empty()
+                        && !Path::new(rest)
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::Normal(_)))
+                    {
                         bail!(
-                            "link `{}` is placed under an unknown folder `{{{f}}}`; expected one of {}",
-                            t.path,
-                            crate::platform::KNOWN_FOLDERS
-                                .iter()
-                                .map(|f| format!("{{{f}}}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
-                    }
-                    // %APPDATA% や Documents は Windows のもの。macOS で ~/AppData を作らない
-                    if crate::platform::windows_only_folder(f) && list != "windows" {
-                        bail!(
-                            "link `{}` is placed under `{{{f}}}`, a Windows folder; \
-                             declare it in the `windows` list",
+                            "link `{}` is placed at `{to}`, which is the folder itself; \
+                             sennit would replace everything in it. Name a path under it",
                             t.path
                         );
                     }
-                    if !rest.is_empty() {
+                    if let Some(f) = folder {
+                        if !crate::platform::KNOWN_FOLDERS.contains(&f) {
+                            bail!(
+                                "link `{}` is placed under an unknown folder `{{{f}}}`; expected one of {}",
+                                t.path,
+                                crate::platform::KNOWN_FOLDERS
+                                    .iter()
+                                    .map(|f| format!("{{{f}}}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                        }
+                        // %APPDATA% や Documents は Windows のもの。macOS で ~/AppData を作らない
+                        if crate::platform::windows_only_folder(f) && list != "windows" {
+                            bail!(
+                                "link `{}` is placed under `{{{f}}}`, a Windows folder; \
+                                 declare it in the `windows` list",
+                                t.path
+                            );
+                        }
+                        if !rest.is_empty() {
+                            paths.push(("link destination", rest));
+                        }
+                    } else {
                         paths.push(("link destination", rest));
                     }
-                } else {
-                    paths.push(("link destination", rest));
+                    // `{home}/x` と `x` は同じ場所。同じ場所へ 2 度置こうとしている
+                    let place = default_place(to);
+                    if seen.contains(&place) {
+                        bail!("link `{}` lists the place `{to}` more than once", t.path);
+                    }
+                    seen.push(place);
                 }
             }
         }
@@ -480,7 +497,9 @@ impl Manifest {
                 .chain(&self.link.windows)
                 .any(|t| {
                     Path::new(&t.path) == rel
-                        || t.to.as_deref().is_some_and(|to| default_place(to) == rel)
+                        || t.to
+                            .as_deref()
+                            .is_some_and(|tos| tos.iter().any(|to| default_place(to) == rel))
                 })
             {
                 bail!("merge output `{out}` is also declared under [link]; sennit would both link and rewrite it");
@@ -515,51 +534,57 @@ impl Manifest {
     ///
     /// `rel` を含む項目のうち、いちばん深いものに従う。`to` の無い項目が
     /// いちばん深ければ、$HOME の下の同じパス。同じ深さなら後に書いたもの
-    /// (common より OS の一覧)。
-    pub fn placement(&self, dirs: &crate::platform::Dirs, rel: &Path) -> Result<Placement> {
+    /// (common より OS の一覧)。いちばん深い項目の `to` が配列なら、その全部。
+    pub fn placements(&self, dirs: &crate::platform::Dirs, rel: &Path) -> Result<Vec<Placement>> {
         let deepest = self
             .targets_here()
             .filter(|t| rel.starts_with(&t.path))
             .max_by_key(|t| Path::new(&t.path).components().count());
         let Some(t) = deepest.filter(|t| t.to.is_some()) else {
-            return Ok(Placement {
+            return Ok(vec![Placement {
                 base: dirs.home.clone(),
                 under: rel.to_path_buf(),
-            });
+            }]);
         };
-        let (base, top) = Self::base_of(dirs, t)?;
         let below = rel.strip_prefix(&t.path).unwrap_or(Path::new(""));
-        Ok(Placement {
-            base,
-            under: if below.as_os_str().is_empty() {
-                top
-            } else {
-                top.join(below)
-            },
-        })
+        Ok(Self::bases_of(dirs, t)?
+            .into_iter()
+            .map(|(base, top)| Placement {
+                base,
+                under: if below.as_os_str().is_empty() {
+                    top
+                } else {
+                    top.join(below)
+                },
+            })
+            .collect())
     }
 
-    /// 項目の配置先の根と、そこからの相対パス(項目そのもの)。
-    fn base_of(dirs: &crate::platform::Dirs, t: &Target) -> Result<(PathBuf, PathBuf)> {
-        match t.to.as_deref() {
-            None => Ok((dirs.home.clone(), PathBuf::from(&t.path))),
-            Some(to) => {
+    /// 項目の配置先それぞれの、根と、そこからの相対パス(項目そのもの)。
+    fn bases_of(dirs: &crate::platform::Dirs, t: &Target) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let Some(tos) = t.to.as_deref() else {
+            return Ok(vec![(dirs.home.clone(), PathBuf::from(&t.path))]);
+        };
+        tos.iter()
+            .map(|to| {
                 let (folder, rest) = split_to(to);
                 let base = match folder {
                     Some(f) => dirs.known(f)?,
                     None => dirs.home.clone(),
                 };
                 Ok((base, PathBuf::from(rest)))
-            }
-        }
+            })
+            .collect()
     }
 
     /// 現在の OS の各項目の (配置先の根, 根からの相対パス)。
     /// 祖先の symlink をどこまで張り替えるかの判断に使う。
     pub fn tops(&self, dirs: &crate::platform::Dirs) -> Result<Vec<(PathBuf, PathBuf)>> {
-        self.targets_here()
-            .map(|t| Self::base_of(dirs, t))
-            .collect()
+        let mut tops = Vec::new();
+        for t in self.targets_here() {
+            tops.extend(Self::bases_of(dirs, t)?);
+        }
+        Ok(tops)
     }
 
     /// この OS で生成する [render] の 出力 -> テンプレート。
@@ -1001,7 +1026,7 @@ mod tests {
         .unwrap();
         let dirs = crate::platform::Dirs::new(PathBuf::from("/h"), false);
         let at = |rel: &str| {
-            let p = m.placement(&dirs, Path::new(rel)).unwrap();
+            let p = m.placements(&dirs, Path::new(rel)).unwrap().remove(0);
             p.base.join(p.under)
         };
         assert_eq!(at("conf/a"), PathBuf::from("/h/conf/a"));
@@ -1017,12 +1042,90 @@ mod tests {
         )
         .unwrap();
         let at = |rel: &str| {
-            let p = m2.placement(&dirs, Path::new(rel)).unwrap();
+            let p = m2.placements(&dirs, Path::new(rel)).unwrap().remove(0);
             p.base.join(p.under)
         };
         assert_eq!(at("win/a"), PathBuf::from("/h/AppData/Roaming/a"));
         assert_eq!(at("win/plain/b"), PathBuf::from("/h/win/plain/b"));
         assert_eq!(m.targets(), vec!["conf", "win/herdr", "conf/deep"]);
+    }
+
+    /// `to` は配列でも書ける。いちばん深い項目の置き先の全部に置く。
+    #[test]
+    fn a_target_can_be_placed_at_several_places() {
+        let m = load(
+            "[link]\ncommon = [\"conf\", { path = \"conf/skills\", to = [\"conf/skills\", \".other/skills\"] }]\n",
+        )
+        .unwrap();
+        let dirs = crate::platform::Dirs::new(PathBuf::from("/h"), false);
+        let at = |rel: &str| -> Vec<PathBuf> {
+            m.placements(&dirs, Path::new(rel))
+                .unwrap()
+                .into_iter()
+                .map(|p| p.base.join(p.under))
+                .collect()
+        };
+        // 浅い項目は 1 か所、深い項目は配列の全部
+        assert_eq!(at("conf/a"), vec![PathBuf::from("/h/conf/a")]);
+        assert_eq!(
+            at("conf/skills/x/SKILL.md"),
+            vec![
+                PathBuf::from("/h/conf/skills/x/SKILL.md"),
+                PathBuf::from("/h/.other/skills/x/SKILL.md"),
+            ]
+        );
+        // 祖先の symlink の判断に使う根は、置き先ごとに 1 つ
+        assert_eq!(m.tops(&dirs).unwrap().len(), 4);
+    }
+
+    /// 配列の各要素も、文字列の `to` と同じ検査を受ける。
+    #[test]
+    fn every_place_in_a_list_is_checked() {
+        for (toml, want) in [
+            ("common = [{ path = \"a\", to = [] }]", "empty"),
+            (
+                "common = [{ path = \"a\", to = [\"b\", \"b\"] }]",
+                "more than once",
+            ),
+            (
+                "common = [{ path = \"a\", to = [\"b\", \"{home}/b\"] }]",
+                "more than once",
+            ),
+            (
+                "common = [{ path = \"a\", to = [\"b\", \"/etc/a\"] }]",
+                "absolute",
+            ),
+            ("common = [{ path = \"a\", to = [\"b\", \"../a\"] }]", ".."),
+            (
+                "common = [{ path = \"a\", to = [\"b\", \"{home}\"] }]",
+                "the folder itself",
+            ),
+            (
+                "common = [{ path = \"a\", to = [\"b\", \"{appdata}/a\"] }]",
+                "a Windows folder",
+            ),
+            (
+                "common = [{ path = \"a\", to = [\"b\", \"{desktop}/a\"] }]",
+                "unknown folder",
+            ),
+            ("common = [{ path = \"a\", to = [1] }]", "invalid type"),
+        ] {
+            let e = load(&format!("[link]\n{toml}\n")).unwrap_err();
+            assert!(format!("{e:#}").contains(want), "{toml}: {e:#}");
+        }
+        assert!(
+            load("[link]\nwindows = [{ path = \"a\", to = [\"b\", \"{appdata}/a\"] }]\n").is_ok()
+        );
+    }
+
+    /// 配列の置き先のどれかが [merge] の出力なら断る。
+    #[test]
+    fn a_merge_output_that_one_of_the_places_is_rejected() {
+        let e = load(
+            "[link]\ncommon = [{ path = \"s\", to = [\"a/s\", \".claude/settings.json\"] }]\n\n[merge.\".claude/settings.json\"]\nfrom = \"s.json\"\n",
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("[link]"), "{e:#}");
     }
 
     /// 試しの --home では、既知のフォルダはその下の既定の場所。

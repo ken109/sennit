@@ -393,8 +393,7 @@ fn linked_into_config_dirs(root: &Path, out: &mut Vec<Requirement>) {
         .chain(&m.link.darwin)
         .chain(&m.link.linux)
         .chain(&m.link.windows);
-    for t in all {
-        let Some(to) = &t.to else { continue };
+    for (t, to) in all.flat_map(|t| t.to.iter().flatten().map(move |to| (t, to))) {
         let (folder, rest) = crate::manifest::split_to(to);
         let rest = Path::new(rest);
         let below = match folder {

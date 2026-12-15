@@ -2907,6 +2907,139 @@ common = ["a", { path = "b", to = "a" }]
     assert!(std::fs::symlink_metadata(r.home_path("a")).is_err());
 }
 
+/// A `to` array links the same path at every place. The deepest entry decides, so
+/// the files below it go to its places only, and each place keeps its own link.
+#[test]
+fn a_target_can_be_placed_at_several_places() {
+    let r = Repo::new("placed-several");
+    r.write("shared/AGENTS.md", "rules\n");
+    r.write("shared/skills/x/SKILL.md", "x\n");
+    r.manifest(
+        r#"
+[link]
+common = [
+    "shared",
+    { path = "shared/AGENTS.md", to = [".a/AGENTS.md", ".b/AGENTS.md"] },
+    { path = "shared/skills", to = [".a/skills", ".b/skills"] },
+]
+"#,
+    );
+    let diff = ok(&r.run(&["diff"]));
+    assert!(diff.contains("4 change(s)"), "{diff}");
+    // each place is named, since the path alone would be ambiguous
+    assert!(diff.contains("-> "), "{diff}");
+    ok(&r.run(&["apply"]));
+    for place in [".a/AGENTS.md", ".b/AGENTS.md"] {
+        assert_eq!(
+            std::fs::read_link(r.home_path(place)).unwrap(),
+            canon(&r.root_path("shared/AGENTS.md")),
+            "{place}"
+        );
+    }
+    for place in [".a/skills/x/SKILL.md", ".b/skills/x/SKILL.md"] {
+        assert_eq!(
+            std::fs::read_link(r.home_path(place)).unwrap(),
+            canon(&r.root_path("shared/skills/x/SKILL.md")),
+            "{place}"
+        );
+    }
+    // the shallower entry did not place them at the repository's own path
+    assert!(std::fs::symlink_metadata(r.home_path("shared/AGENTS.md")).is_err());
+    assert!(std::fs::symlink_metadata(r.home_path("shared/skills")).is_err());
+    let list = ok(&r.run(&["list"]));
+    assert!(list.contains("4 link(s), 0 need change"), "{list}");
+    let again = ok(&r.run(&["apply"]));
+    assert!(again.contains("already up to date (4 links)"), "{again}");
+}
+
+/// A place dropped from the array is pruned; the others stay. Dropping the whole
+/// entry prunes every place.
+#[test]
+fn a_place_removed_from_the_list_is_pruned() {
+    let r = Repo::new("placed-several-prune");
+    r.write("shared/AGENTS.md", "rules\n");
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/AGENTS.md", to = [".a/AGENTS.md", ".b/AGENTS.md", "AGENTS.md"] }]
+"#,
+    );
+    ok(&r.run(&["apply"]));
+    for place in [".a/AGENTS.md", ".b/AGENTS.md", "AGENTS.md"] {
+        assert!(
+            std::fs::symlink_metadata(r.home_path(place)).is_ok(),
+            "{place}"
+        );
+    }
+
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/AGENTS.md", to = [".a/AGENTS.md", "AGENTS.md"] }]
+"#,
+    );
+    let out = ok(&r.run(&["apply"]));
+    assert!(out.contains("prune"), "{out}");
+    assert!(std::fs::symlink_metadata(r.home_path(".b/AGENTS.md")).is_err());
+    assert!(std::fs::symlink_metadata(r.home_path(".a/AGENTS.md")).is_ok());
+    assert!(std::fs::symlink_metadata(r.home_path("AGENTS.md")).is_ok());
+
+    // back to a single place: the state reads back, and the rest is pruned
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/AGENTS.md", to = ".a/AGENTS.md" }]
+"#,
+    );
+    ok(&r.run(&["apply"]));
+    assert!(std::fs::symlink_metadata(r.home_path("AGENTS.md")).is_err());
+    assert!(std::fs::symlink_metadata(r.home_path(".a/AGENTS.md")).is_ok());
+
+    r.manifest("[link]\ncommon = []\n");
+    ok(&r.run(&["apply"]));
+    assert!(std::fs::symlink_metadata(r.home_path(".a/AGENTS.md")).is_err());
+}
+
+/// A place in the array that another entry also uses is refused before anything is linked.
+#[test]
+fn a_place_in_a_list_taken_by_another_entry_is_refused() {
+    let r = Repo::new("placed-several-twice");
+    r.write("a/x.conf", "a\n");
+    r.write("b/x.conf", "b\n");
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "a", to = ["one", "two"] }, { path = "b", to = ["three", "two"] }]
+"#,
+    );
+    let out = r.run(&["apply"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("both placed at"), "{err}");
+    for place in ["one", "two", "three"] {
+        assert!(
+            std::fs::symlink_metadata(r.home_path(place)).is_err(),
+            "{place}"
+        );
+    }
+}
+
+/// An empty list or a repeated place is refused when the manifest is read.
+#[test]
+fn an_empty_or_repeated_list_of_places_is_refused() {
+    let r = Repo::new("placed-several-bad");
+    r.write("a/x.conf", "a\n");
+    for (to, want) in [("[]", "empty"), ("[\"p\", \"p\"]", "more than once")] {
+        r.manifest(&format!(
+            "[link]\ncommon = [{{ path = \"a\", to = {to} }}]\n"
+        ));
+        let out = r.run(&["apply"]);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(want), "{to}: {err}");
+    }
+}
+
 /// A known folder in the `windows` list resolves under `--home` there (never the
 /// real profile), and the entry does nothing on other platforms.
 #[test]

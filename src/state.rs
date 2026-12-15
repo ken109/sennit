@@ -24,12 +24,43 @@ pub struct State {
     /// 載っていない既存ファイルは利用者のものとして、最初の 1 回だけ退避する。
     #[serde(default)]
     pub merged: Vec<String>,
-    /// `links` のうち、$HOME の同じパス以外へ置いたもの: リポジトリ内のパス -> 配置先。
+    /// `links` のうち、$HOME の同じパスだけには置かなかったもの: リポジトリ内のパス -> 配置先。
     ///
-    /// `[link]` の `to` で置いたもの。載っていなければ `$HOME/<パス>` に置いたとみなす
+    /// `[link]` の `to` で置いたもの。`to` が配列なら、置いた場所の全部。
+    /// 載っていなければ `$HOME/<パス>` に置いたとみなす
     /// (これを知らない版が書いた記録も同じに読める)。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub placed: std::collections::BTreeMap<PathBuf, PathBuf>,
+    pub placed: std::collections::BTreeMap<PathBuf, Dests>,
+}
+
+/// 1 つのパスを置いた場所の一覧。
+///
+/// 1 か所なら文字列で書く。`to` が配列でなかった版の記録と同じ形のまま読み書きできる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dests(pub Vec<PathBuf>);
+
+impl Serialize for Dests {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [one] => one.serialize(s),
+            many => many.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Dests {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(PathBuf),
+            Many(Vec<PathBuf>),
+        }
+        Ok(Dests(match OneOrMany::deserialize(d)? {
+            OneOrMany::One(p) => vec![p],
+            OneOrMany::Many(v) => v,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,11 +113,11 @@ impl State {
     }
 
     /// 前回そのパスを置いた場所。
-    pub fn placed_at(&self, home: &Path, rel: &Path) -> PathBuf {
+    pub fn placed_at(&self, home: &Path, rel: &Path) -> Vec<PathBuf> {
         self.placed
             .get(rel)
-            .cloned()
-            .unwrap_or_else(|| home.join(rel))
+            .map(|d| d.0.clone())
+            .unwrap_or_else(|| vec![home.join(rel)])
     }
 
     /// 前回張った場所のうち、今回は張らない場所: (リポジトリ内のパス, 前回の配置先)。
@@ -104,12 +135,15 @@ impl State {
     ) -> Vec<(PathBuf, PathBuf)> {
         self.links
             .iter()
-            .filter_map(|old| {
-                let was = self.placed_at(home, old);
-                let still = current
+            .flat_map(|old| {
+                self.placed_at(home, old)
+                    .into_iter()
+                    .map(move |was| (old.clone(), was))
+            })
+            .filter(|(_, was)| {
+                !current
                     .iter()
-                    .any(|(_, dest)| crate::platform::same_path(dest, &was));
-                (!still).then(|| (old.clone(), was))
+                    .any(|(_, dest)| crate::platform::same_path(dest, was))
             })
             .collect()
     }
@@ -147,7 +181,7 @@ mod tests {
             ..Default::default()
         };
         st.placed
-            .insert(PathBuf::from("b"), PathBuf::from("/docs/b"));
+            .insert(PathBuf::from("b"), Dests(vec![PathBuf::from("/docs/b")]));
         let now = vec![
             (PathBuf::from("a"), PathBuf::from("/h/a")),
             (PathBuf::from("b"), PathBuf::from("/onedrive/b")),
@@ -170,6 +204,46 @@ mod tests {
         );
     }
 
+    /// 1 か所なら文字列、複数なら配列で書く。どちらも読める。
+    #[test]
+    fn placed_reads_and_writes_one_place_or_several() {
+        let st: State = serde_json::from_str(
+            r#"{"links":["a","b"],"placed":{"a":"/docs/a","b":["/x/b","/y/b"]}}"#,
+        )
+        .unwrap();
+        let home = Path::new("/h");
+        assert_eq!(
+            st.placed_at(home, Path::new("a")),
+            vec![PathBuf::from("/docs/a")]
+        );
+        assert_eq!(
+            st.placed_at(home, Path::new("b")),
+            vec![PathBuf::from("/x/b"), PathBuf::from("/y/b")]
+        );
+        let text = serde_json::to_string(&st).unwrap();
+        assert!(text.contains(r#""a":"/docs/a""#), "{text}");
+        assert!(text.contains(r#""b":["/x/b","/y/b"]"#), "{text}");
+    }
+
+    /// 複数の置き先のうち、配列から消えたものだけが stale。
+    #[test]
+    fn a_place_dropped_from_a_list_is_stale() {
+        let home = PathBuf::from("/h");
+        let mut st = State {
+            links: vec![PathBuf::from("a")],
+            ..Default::default()
+        };
+        st.placed.insert(
+            PathBuf::from("a"),
+            Dests(vec![PathBuf::from("/h/a"), PathBuf::from("/x/a")]),
+        );
+        let now = vec![(PathBuf::from("a"), PathBuf::from("/h/a"))];
+        assert_eq!(
+            st.stale_dests(&home, &now),
+            vec![(PathBuf::from("a"), PathBuf::from("/x/a"))]
+        );
+    }
+
     /// これを知らない版が書いた記録(placed が無い)も読める。
     #[test]
     fn a_state_without_placed_reads() {
@@ -177,7 +251,7 @@ mod tests {
         assert!(st.placed.is_empty());
         assert_eq!(
             st.placed_at(Path::new("/h"), Path::new("a")),
-            PathBuf::from("/h/a")
+            vec![PathBuf::from("/h/a")]
         );
         // 空なら書き出さない。旧い版の読む形が変わらない
         assert!(!serde_json::to_string(&st).unwrap().contains("placed"));

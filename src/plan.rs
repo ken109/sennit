@@ -1,4 +1,4 @@
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, Placement};
 use crate::platform::Dirs;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -143,7 +143,8 @@ impl Plan {
     ) -> Result<()> {
         // [link] の対象が重なっていると同じパスが二度入り、二度目の
         // symlink が EEXIST で落ちる。diff も --dry-run も何も言わないまま、
-        // 最初の apply だけが途中で止まる。
+        // 最初の apply だけが途中で止まる。置き先が複数でも、1 つのパスの
+        // 項目はここでまとめて入るので、ここに残っていれば二度目。
         if entries.iter().any(|e| e.rel == rel) {
             return Ok(());
         }
@@ -160,7 +161,22 @@ impl Plan {
         {
             return Ok(());
         }
-        let place = manifest.placement(dirs, rel)?;
+        for place in manifest.placements(dirs, rel)? {
+            Self::push_at(entries, root, dirs, tops, manifest, rel, place)?;
+        }
+        Ok(())
+    }
+
+    /// `rel` を置き先 1 か所へ置く項目を足す。
+    fn push_at(
+        entries: &mut Vec<Entry>,
+        root: &Path,
+        dirs: &Dirs,
+        tops: &[(PathBuf, PathBuf)],
+        manifest: &Manifest,
+        rel: &Path,
+        place: Placement,
+    ) -> Result<()> {
         // 読み込みの検査で断っているが、ここでも確かめる。配置先がフォルダそのものだと
         // apply はそのフォルダを退避するか消してから張る
         if !place
@@ -230,6 +246,15 @@ impl Plan {
         Ok(())
     }
 
+    /// 表示用の名前。置き先が複数あるパスは、どの置き先かも添える。
+    pub fn label(&self, e: &Entry) -> String {
+        if self.entries.iter().filter(|o| o.rel == e.rel).count() > 1 {
+            format!("{} -> {}", e.rel.display(), e.dest.display())
+        } else {
+            e.rel.display().to_string()
+        }
+    }
+
     pub fn changes(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(|e| e.state.needs_change())
     }
@@ -239,13 +264,23 @@ impl Plan {
         ancestor_link(root, &e.base, &e.under, &self.tops)
     }
 
-    /// `to` で $HOME の同じパス以外へ置く項目の、リポジトリ内のパス -> 配置先。
+    /// `to` で、$HOME の同じパスだけ以外へ置く項目の、リポジトリ内のパス -> 配置先の全部。
     /// state に残し、宣言から外れたときに prune する場所を知るのに使う。
-    pub fn placed_elsewhere(&self, home: &Path) -> std::collections::BTreeMap<PathBuf, PathBuf> {
-        self.entries
-            .iter()
-            .filter(|e| !crate::platform::same_path(&e.dest, &home.join(&e.rel)))
-            .map(|e| (e.rel.clone(), e.dest.clone()))
+    /// `to` が配列なら、$HOME の同じパスに置く分も含めた全部を載せる。
+    pub fn placed_elsewhere(
+        &self,
+        home: &Path,
+    ) -> std::collections::BTreeMap<PathBuf, crate::state::Dests> {
+        let mut out: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for e in &self.entries {
+            out.entry(e.rel.clone()).or_default().push(e.dest.clone());
+        }
+        out.into_iter()
+            .filter(|(rel, dests)| {
+                !matches!(dests.as_slice(), [d] if crate::platform::same_path(d, &home.join(rel)))
+            })
+            .map(|(rel, dests)| (rel, crate::state::Dests(dests)))
             .collect()
     }
 

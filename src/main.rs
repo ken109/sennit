@@ -719,9 +719,10 @@ fn apply(
 
     // 記録に載せるのは実際に張ったものだけ。まだ作られていない生成物を
     // 載せると、次の apply がそれを stale と見なして消しにかかる。
+    // 置き先が複数のパスは項目が複数あるが、記録に載せるのは 1 回
     let mut current: Vec<PathBuf> = Vec::new();
     for e in &plan.entries {
-        if placeable(e)? {
+        if placeable(e)? && !current.contains(&e.rel) {
             current.push(e.rel.clone());
         }
     }
@@ -761,9 +762,14 @@ fn apply(
 
     // 途中で落ちても記録できるよう、張れたものを順に積む。既に正しく
     // 張られていたものが出発点。
+    // 置き先の 1 か所でも張ってあれば、そのパスは記録に載る
     let mut placed: Vec<PathBuf> = current
         .iter()
-        .filter(|rel| !plan.changes().any(|e| &&e.rel == rel))
+        .filter(|rel| {
+            plan.entries
+                .iter()
+                .any(|e| &&e.rel == rel && !e.state.needs_change())
+        })
         .cloned()
         .collect();
 
@@ -797,7 +803,7 @@ fn apply(
     }
 
     for e in &not_yet {
-        println!("  {:>8}  {}  (not generated yet)", "defer", e.rel.display());
+        println!("  {:>8}  {}  (not generated yet)", "defer", plan.label(e));
     }
 
     for e in &changes {
@@ -814,7 +820,7 @@ fn apply(
             State::Ancestor { .. } => "relink-parent",
             State::Linked => unreachable!(),
         };
-        println!("  {:>8}  {}", verb, e.rel.display());
+        println!("  {:>8}  {}", verb, plan.label(e));
 
         if dry_run {
             continue;
@@ -902,7 +908,11 @@ fn apply(
         })();
 
         match step {
-            Ok(()) => placed.push(e.rel.clone()),
+            Ok(()) => {
+                if !placed.contains(&e.rel) {
+                    placed.push(e.rel.clone());
+                }
+            }
             Err(err) => {
                 // ここまでに張ったものは $HOME に在る。記録せずに抜けると
                 // 次の apply がそれを知らず、宣言から外しても prune できない
@@ -1308,10 +1318,10 @@ fn print_diff(plan: &Plan, merges: &[merge::Planned], env: &merge::Env) {
     }
     for e in &changes {
         match &e.state {
-            State::Missing => println!("\x1b[32m+\x1b[0m {}", e.rel.display()),
+            State::Missing => println!("\x1b[32m+\x1b[0m {}", plan.label(e)),
             State::Wrong { current } => println!(
                 "\x1b[33m~\x1b[0m {}\n    now -> {}\n    new -> {}",
-                e.rel.display(),
+                plan.label(e),
                 current.display(),
                 e.src.display()
             ),
@@ -1322,13 +1332,13 @@ fn print_diff(plan: &Plan, merges: &[merge::Planned], env: &merge::Env) {
                 };
                 println!(
                     "\x1b[31m!\x1b[0m {}  ({what} is in the way; would be moved aside)",
-                    e.rel.display()
+                    plan.label(e)
                 )
             }
             State::Ancestor { link } => println!(
                 "\x1b[33m~\x1b[0m {}  (relink-parent: {} is a symlink; \
                  it becomes a real directory)",
-                e.rel.display(),
+                plan.label(e),
                 link.display()
             ),
             State::Linked => {}

@@ -65,3 +65,26 @@ macro_rules! short_or_table {
         }
     };
 }
+
+/// A string, or an array of strings, read as a list. For `#[serde(deserialize_with)]`.
+pub fn string_or_list<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    struct L;
+
+    impl<'de> Visitor<'de> for L {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string, or an array of strings")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Vec<String>, E> {
+            Ok(vec![v.to_string()])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Vec<String>, A::Error> {
+            Vec::<String>::deserialize(de::value::SeqAccessDeserializer::new(seq))
+        }
+    }
+
+    d.deserialize_any(L)
+}
