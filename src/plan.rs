@@ -229,6 +229,26 @@ impl Plan {
             Some(link) => State::Ancestor { link },
             None => inspect(&src, &dest),
         };
+        // 同じパスの置き先どうしが、途中の symlink 経由で同じ実体を指していないか。
+        // 文字では別の場所でも、1 つ目を張ると 2 つ目はもうそこに在って EEXIST で落ち、
+        // 片方を外すと prune が残した方のリンクまで消す。祖先を張り替える項目は
+        // 実ディレクトリになるので、実体では比べない。
+        if !matches!(state, State::Ancestor { .. }) {
+            let here = resolved_place(&dest);
+            if let Some(other) = entries.iter().find(|e| {
+                e.rel == rel
+                    && !matches!(e.state, State::Ancestor { .. })
+                    && crate::platform::same_path(&resolved_place(&e.dest), &here)
+            }) {
+                anyhow::bail!(
+                    "`{}` is placed at both {} and {}, but they are the same place: a symlink \
+                     above one of them leads to the other. Drop one from `to`, or remove the symlink",
+                    rel.display(),
+                    other.dest.display(),
+                    dest.display()
+                );
+            }
+        }
         // 置くのはファイル。そこに実ディレクトリがあるなら、退避も削除もしない。
         // ディレクトリごと退避すると、中のほかの設定(~/.config 全体など)まで
         // 巻き込む。`to` の書き損じ(`{ path = "starship.toml", to = ".config" }`)で起きる
@@ -298,6 +318,25 @@ impl Plan {
             .map(|e| (e.rel.clone(), e.dest.clone()))
             .collect()
     }
+}
+
+/// 配置先の実体の場所。途中の symlink を辿った祖先に、残りの名前を付ける。
+///
+/// 自身が symlink でも辿らない(リンクそのものが置かれる場所なので)。祖先が
+/// まだ無ければ、在るところまでを辿って残りは文字のまま。
+pub fn resolved_place(dest: &Path) -> PathBuf {
+    let mut rest = PathBuf::new();
+    let mut cur = dest.to_path_buf();
+    while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
+        rest = Path::new(&name).join(&rest);
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(real) = crate::platform::canonicalize(&cur) {
+            return real.join(rest);
+        }
+    }
+    dest.to_path_buf()
 }
 
 /// `rel` の祖先(home の直下から dest の親まで)にある symlink のうち、

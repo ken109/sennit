@@ -3000,6 +3000,73 @@ common = [{ path = "shared/AGENTS.md", to = ".a/AGENTS.md" }]
     assert!(std::fs::symlink_metadata(r.home_path(".a/AGENTS.md")).is_err());
 }
 
+/// Two places of one array that are the same directory through a symlink are refused
+/// before anything is linked, instead of failing halfway on the second one.
+#[cfg(unix)]
+#[test]
+fn places_that_are_one_directory_through_a_symlink_are_refused() {
+    let r = Repo::new("placed-several-alias");
+    r.write("shared/skills/x/SKILL.md", "x\n");
+    std::fs::create_dir_all(r.home_path(".a/skills")).unwrap();
+    symlink(r.home_path(".a/skills"), r.home_path(".b/skills"));
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/skills", to = [".a/skills", ".b/skills"] }]
+"#,
+    );
+    for cmd in ["diff", "apply"] {
+        let out = r.run(&[cmd]);
+        assert!(!out.status.success(), "{cmd}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("the same place"), "{cmd}: {err}");
+    }
+    assert!(std::fs::symlink_metadata(r.home_path(".a/skills/x/SKILL.md")).is_err());
+}
+
+/// A place that became an alias of another after both were linked does not make the
+/// prune remove the link that stays: it is the same file.
+#[cfg(unix)]
+#[test]
+fn pruning_a_place_does_not_remove_the_link_of_its_alias() {
+    let r = Repo::new("placed-several-prune-alias");
+    r.write("shared/skills/x/SKILL.md", "x\n");
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/skills", to = [".a/skills", ".b/skills"] }]
+"#,
+    );
+    ok(&r.run(&["apply"]));
+    // `.b/skills` is replaced by a link to `.a/skills`
+    std::fs::remove_dir_all(r.home_path(".b/skills")).unwrap();
+    symlink(r.home_path(".a/skills"), r.home_path(".b/skills"));
+
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/skills", to = ".a/skills" }]
+"#,
+    );
+    ok(&r.run(&["apply"]));
+    assert_eq!(
+        std::fs::read_link(r.home_path(".a/skills/x/SKILL.md")).unwrap(),
+        canon(&r.root_path("shared/skills/x/SKILL.md"))
+    );
+
+    // moving a string `to` between the two names keeps the link as well
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "shared/skills", to = ".b/skills" }]
+"#,
+    );
+    ok(&r.run(&["apply"]));
+    assert!(std::fs::symlink_metadata(r.home_path(".a/skills/x/SKILL.md")).is_ok());
+    let list = ok(&r.run(&["list"]));
+    assert!(list.contains("1 link(s), 0 need change"), "{list}");
+}
+
 /// A place in the array that another entry also uses is refused before anything is linked.
 #[test]
 fn a_place_in_a_list_taken_by_another_entry_is_refused() {

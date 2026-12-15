@@ -167,9 +167,14 @@ entry that contains it and nowhere else, so with `common = ["conf", { path = "co
 to = ["a/deep", "b/deep"] }]` the files under `conf/deep` go to `~/a/deep` and `~/b/deep`
 and not to `~/conf/deep`. The check that two entries must not put files at the same place
 applies to each place on its own: if any one place of an array is also used by another entry,
-apply is refused before anything is linked. The state records every place; dropping one
+apply is refused before anything is linked. So are two places of one array that are the same
+place on disk because a symlink above one of them leads to the other (`~/.b/skills` being a
+link to `~/.a/skills`): the first link would already be the second, so `apply` names both and
+asks you to drop one or remove the symlink. The state records every place; dropping one
 from the array prunes just that link, and `diff`, `list` and `--dry-run` show each place on
-its own line (`diff` and `apply` add `-> place` to the path when it has more than one).
+its own line (`diff` and `apply` add `-> place` to the path when it has more than one). A link is not pruned if,
+through such a symlink, it is the same file as one this run places, which also keeps a
+`to` that moves between two names of the same place from removing what it just linked.
 sennit 0.24 and earlier refuse a manifest that uses an array here, and read a state that
 records more than one place for a path as a corrupt one.
 

@@ -779,11 +779,22 @@ fn apply(
     // 消してよいのは自分が張ったリンクだけ。管理をやめた後に利用者が
     // 別の場所を指すリンクを自分で張り直していることがあり、それを
     // 「前回の記録に載っている」というだけで消すのは越権になる。
+    let now_resolved: Vec<PathBuf> = plan
+        .entries
+        .iter()
+        .map(|e| plan::resolved_place(&e.dest))
+        .collect();
     for (rel, dest) in &stale {
         let Ok(meta) = std::fs::symlink_metadata(dest) else {
             continue;
         };
         if !meta.file_type().is_symlink() {
+            continue;
+        }
+        // 途中の symlink 経由で、今回張る場所と同じ実体なら、消すと今回の分まで消える
+        // (置き先どうしが別名の間で `to` を動かしたとき)
+        let was = plan::resolved_place(dest);
+        if now_resolved.iter().any(|r| platform::same_path(r, &was)) {
             continue;
         }
         if !plan::link_into_repo(root, dest) {
