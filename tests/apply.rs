@@ -3132,6 +3132,323 @@ fn an_empty_or_repeated_list_of_places_is_refused() {
     }
 }
 
+/// The manifest for the whole-link tests: `.agents/skills` placed whole at one place and
+/// file by file at another.
+const WHOLE_AND_FILES: &str = r#"
+[link]
+common = [
+    { path = ".agents/skills", to = [
+        { to = "{home}/.agents/skills", whole = true },
+        ".claude/skills",
+    ] },
+]
+"#;
+
+/// A place written with `whole = true` gets one link to the directory; the other places
+/// of the same entry stay file by file. `diff`, `list` and `--dry-run` say which is which.
+#[test]
+fn a_whole_place_is_one_link_and_the_others_stay_file_by_file() {
+    let r = Repo::new("whole-basic");
+    r.write(".agents/skills/x/SKILL.md", "x\n");
+    r.manifest(WHOLE_AND_FILES);
+
+    let diff = ok(&r.run(&["diff"]));
+    assert!(diff.contains("(whole)"), "{diff}");
+    assert!(diff.contains("2 change(s)"), "{diff}");
+    let dry = ok(&r.run(&["apply", "--dry-run"]));
+    assert!(dry.contains("(whole)"), "{dry}");
+    assert!(
+        std::fs::symlink_metadata(r.home_path(".agents/skills")).is_err(),
+        "--dry-run wrote"
+    );
+
+    ok(&r.run(&["apply"]));
+    assert_eq!(
+        std::fs::read_link(r.home_path(".agents/skills")).unwrap(),
+        canon(&r.root_path(".agents/skills"))
+    );
+    let files = std::fs::symlink_metadata(r.home_path(".claude/skills")).unwrap();
+    assert!(
+        files.is_dir() && !files.file_type().is_symlink(),
+        "a real directory"
+    );
+    assert_eq!(
+        std::fs::read_link(r.home_path(".claude/skills/x/SKILL.md")).unwrap(),
+        canon(&r.root_path(".agents/skills/x/SKILL.md"))
+    );
+
+    let list = ok(&r.run(&["list"]));
+    assert!(list.contains("(whole)"), "{list}");
+    assert!(list.contains("2 link(s), 0 need change"), "{list}");
+    let state = std::fs::read_to_string(r.home_path(".local/state/sennit/state.json")).unwrap();
+    assert!(state.contains(r#""whole": true"#), "{state}");
+    let again = ok(&r.run(&["apply"]));
+    assert!(again.contains("already up to date (2 links)"), "{again}");
+
+    // a file added to the directory shows through the one link, and needs no apply
+    r.write(".agents/skills/y/SKILL.md", "y\n");
+    assert!(r.home_path(".agents/skills/y/SKILL.md").is_file());
+}
+
+/// `whole = false`, and a table without `whole`, are the same as a string.
+#[test]
+fn whole_false_is_the_same_as_a_string() {
+    let r = Repo::new("whole-false");
+    r.write("conf/a.conf", "a\n");
+    r.manifest(
+        r#"
+[link]
+common = [{ path = "conf", to = [{ to = "one", whole = false }, { to = "two" }] }]
+"#,
+    );
+    ok(&r.run(&["apply"]));
+    for place in ["one/a.conf", "two/a.conf"] {
+        assert!(
+            std::fs::symlink_metadata(r.home_path(place))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{place}"
+        );
+    }
+    assert!(!std::fs::symlink_metadata(r.home_path("one"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// A `to` that is one table, not an array, is read too.
+#[test]
+fn a_single_table_is_a_whole_place() {
+    let r = Repo::new("whole-single");
+    r.write("conf/a.conf", "a\n");
+    r.manifest("[link]\ncommon = [{ path = \"conf\", to = { to = \"out\", whole = true } }]\n");
+    ok(&r.run(&["apply"]));
+    assert_eq!(
+        std::fs::read_link(r.home_path("out")).unwrap(),
+        canon(&r.root_path("conf"))
+    );
+}
+
+/// Going from file by file to whole prunes the links the last apply placed, takes away
+/// the directories that leaves empty, and puts the one link. `--dry-run` says so first.
+#[test]
+fn a_directory_of_links_becomes_a_whole_link() {
+    let r = Repo::new("whole-migrate");
+    r.write(".agents/skills/x/SKILL.md", "x\n");
+    r.write(".agents/skills/y/z/SKILL.md", "z\n");
+    r.manifest("[link]\ncommon = [\".agents/skills\"]\n");
+    ok(&r.run(&["apply"]));
+    assert!(r.home_path(".agents/skills/x/SKILL.md").is_file());
+
+    r.manifest(WHOLE_AND_FILES);
+    let dry = ok(&r.run(&["apply", "--dry-run"]));
+    assert!(dry.contains("prune"), "{dry}");
+    assert!(dry.contains("migrate"), "{dry}");
+    assert!(
+        std::fs::symlink_metadata(r.home_path(".agents/skills/x/SKILL.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "--dry-run pruned"
+    );
+    assert!(ok(&r.run(&["diff"])).contains("a directory"));
+
+    ok(&r.run(&["apply"]));
+    assert_eq!(
+        std::fs::read_link(r.home_path(".agents/skills")).unwrap(),
+        canon(&r.root_path(".agents/skills"))
+    );
+    assert!(r.home_path(".claude/skills/y/z/SKILL.md").is_file());
+    let again = ok(&r.run(&["apply"]));
+    assert!(again.contains("already up to date"), "{again}");
+}
+
+/// A file in that directory that sennit did not place stops the migration, naming it.
+/// Nothing is pruned, moved or deleted.
+#[test]
+fn a_file_sennit_did_not_place_stops_the_migration() {
+    let r = Repo::new("whole-leftover");
+    r.write(".agents/skills/x/SKILL.md", "x\n");
+    r.manifest("[link]\ncommon = [\".agents/skills\"]\n");
+    ok(&r.run(&["apply"]));
+    r.write_home(".agents/skills/x/notes.txt", "mine\n");
+
+    r.manifest(WHOLE_AND_FILES);
+    for args in [
+        &["apply", "--dry-run"][..],
+        &["apply"][..],
+        &["apply", "--no-backup"][..],
+    ] {
+        let out = r.run(args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("notes.txt"), "{err}");
+        assert!(err.contains("placed whole"), "{err}");
+    }
+    let dir = std::fs::symlink_metadata(r.home_path(".agents/skills")).unwrap();
+    assert!(dir.is_dir() && !dir.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(r.home_path(".agents/skills/x/notes.txt")).unwrap(),
+        "mine\n"
+    );
+    assert!(
+        std::fs::symlink_metadata(r.home_path(".agents/skills/x/SKILL.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the earlier links are pruned only once the migration can finish"
+    );
+}
+
+/// Going back from whole to file by file removes the one link, makes a real directory and
+/// links the files in it.
+#[test]
+fn a_whole_link_becomes_a_directory_of_links() {
+    let r = Repo::new("whole-unmigrate");
+    r.write(".agents/skills/x/SKILL.md", "x\n");
+    r.manifest(WHOLE_AND_FILES);
+    ok(&r.run(&["apply"]));
+    assert!(std::fs::symlink_metadata(r.home_path(".agents/skills"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    r.manifest("[link]\ncommon = [{ path = \".agents/skills\", to = [\".agents/skills\", \".claude/skills\"] }]\n");
+    ok(&r.run(&["apply"]));
+    let dir = std::fs::symlink_metadata(r.home_path(".agents/skills")).unwrap();
+    assert!(
+        dir.is_dir() && !dir.file_type().is_symlink(),
+        "a real directory"
+    );
+    for place in [".agents/skills/x/SKILL.md", ".claude/skills/x/SKILL.md"] {
+        assert_eq!(
+            std::fs::read_link(r.home_path(place)).unwrap(),
+            canon(&r.root_path(".agents/skills/x/SKILL.md")),
+            "{place}"
+        );
+    }
+    // the repository was not written through the old link
+    assert_eq!(
+        std::fs::read_to_string(r.root_path(".agents/skills/x/SKILL.md")).unwrap(),
+        "x\n"
+    );
+    let again = ok(&r.run(&["apply"]));
+    assert!(again.contains("already up to date"), "{again}");
+}
+
+/// A place that is taken by a file is moved aside like any other; a link to somewhere
+/// else is relinked; dropping the entry prunes the one link and nothing else.
+#[test]
+fn a_whole_place_follows_the_rules_of_a_file_place() {
+    let r = Repo::new("whole-states");
+    r.write("conf/a.conf", "a\n");
+    r.manifest("[link]\ncommon = [{ path = \"conf\", to = { to = \"out\", whole = true } }]\n");
+
+    r.write_home("out", "mine\n");
+    let out = ok(&r.run(&["apply"]));
+    assert!(out.contains("backup"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(r.home_path("out.sennit-backup")).unwrap(),
+        "mine\n"
+    );
+    assert!(std::fs::symlink_metadata(r.home_path("out"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    std::fs::remove_file(r.home_path("out")).unwrap();
+    let elsewhere = r.home_path("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    symlink(&elsewhere, r.home_path("out"));
+    let out = ok(&r.run(&["apply"]));
+    assert!(out.contains("relink"), "{out}");
+    assert_eq!(
+        std::fs::read_link(r.home_path("out")).unwrap(),
+        canon(&r.root_path("conf"))
+    );
+
+    r.manifest("[link]\ncommon = []\n");
+    let out = ok(&r.run(&["apply"]));
+    assert!(out.contains("prune"), "{out}");
+    assert!(std::fs::symlink_metadata(r.home_path("out")).is_err());
+    assert!(r.root_path("conf/a.conf").is_file());
+}
+
+/// `whole` on an entry that is a file is refused when the manifest is read.
+#[test]
+fn whole_on_a_file_is_refused() {
+    let r = Repo::new("whole-file");
+    r.write("a.conf", "a\n");
+    r.manifest(
+        "[link]\ncommon = [{ path = \"a.conf\", to = { to = \"b.conf\", whole = true } }]\n",
+    );
+    let out = r.run(&["apply"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("is a file"), "{err}");
+    assert!(std::fs::symlink_metadata(r.home_path("b.conf")).is_err());
+}
+
+/// One link covers everything in the directory, so an entry inside it, or an `ignore`
+/// that hits something in it, is refused rather than quietly dropped.
+#[test]
+fn nothing_can_be_carved_out_of_a_whole_place() {
+    let r = Repo::new("whole-carved");
+    r.write("d/a.conf", "a\n");
+    r.write("d/sub/b.conf", "b\n");
+    r.write("d/cache.tmp", "t\n");
+    let whole = "{ path = \"d\", to = { to = \"out\", whole = true } }";
+
+    r.manifest(&format!("[link]\ncommon = [{whole}, \"d/sub\"]\n"));
+    let out = r.run(&["apply"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("`d/sub` is inside `d`"), "{err}");
+
+    r.manifest(&format!(
+        "[link]\ncommon = [{whole}]\nignore = [\"*.tmp\"]\n"
+    ));
+    let out = r.run(&["apply"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cache.tmp"), "{err}");
+    assert!(err.contains("ignore"), "{err}");
+
+    // an `ignore` that hits nothing inside is fine
+    r.manifest(&format!(
+        "[link]\ncommon = [{whole}]\nignore = [\"*.bak\"]\n"
+    ));
+    ok(&r.run(&["apply"]));
+    assert!(std::fs::symlink_metadata(r.home_path("out"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// Another entry's place inside a whole place would write into the repository through
+/// the link, so the two are refused before anything is linked.
+#[test]
+fn a_place_inside_a_whole_place_is_refused() {
+    let r = Repo::new("whole-inside");
+    r.write("a/x.conf", "a\n");
+    r.write("b/y.conf", "b\n");
+    for common in [
+        "[{ path = \"a\", to = { to = \"p\", whole = true } }, { path = \"b\", to = \"p/q\" }]",
+        "[{ path = \"b\", to = \"p/q\" }, { path = \"a\", to = { to = \"p\", whole = true } }]",
+    ] {
+        r.manifest(&format!("[link]\ncommon = {common}\n"));
+        let out = r.run(&["apply"]);
+        assert!(!out.status.success(), "{common}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("placed whole"), "{err}");
+        assert!(
+            std::fs::symlink_metadata(r.home_path("p")).is_err(),
+            "{common}"
+        );
+    }
+}
+
 /// A known folder in the `windows` list resolves under `--home` there (never the
 /// real profile), and the entry does nothing on other platforms.
 #[test]
