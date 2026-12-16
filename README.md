@@ -79,7 +79,7 @@ sennit apply   # place the symlinks
 from anywhere inside your repository.
 
 Directories are linked file by file rather than as a whole, so that a tool writing into
-`~/.config/something/` does not make untracked files appear inside your repository.
+`~/.config/something/` does not make untracked files appear inside your repository. A place can opt out with `whole`, described under `to` below.
 
 `ignore` takes glob patterns, matched against paths relative to the repository root:
 
@@ -159,7 +159,7 @@ common = [
 
 Each element follows the rules of a single `to`: the same folders, the same refusal of
 anything that is not under its folder, and Windows-only folders only in the `windows`
-list. A directory is linked file by file at every place. An empty array, or the same
+list. A directory is linked file by file at every place, unless that place says `whole` (below). An empty array, or the same
 place written twice (`"x"`, `"./x"` and `"{home}/x"` are the same place), is refused when
 the manifest is read. Places that only turn out to be the same on disk, such as a
 `{documents}/x` and a `Documents/x` when Documents has been moved, are caught when linking. The deepest entry still decides: a file is placed at all the places of the deepest
@@ -178,6 +178,43 @@ through such a symlink, it is the same file as one this run places, which also k
 `to` that moves between two names of the same place from removing what it just linked.
 sennit 0.24 and earlier refuse a manifest that uses an array here, and read a state that
 records more than one place for a path as a corrupt one.
+
+Some tools do not follow a symlink to a file, so a directory linked file by file is
+invisible to them. An element of `to` can be a table with `whole = true` to place the
+directory itself as one symlink instead:
+
+```toml
+[link]
+common = [
+    { path = "shared/skills", to = [
+        { to = "{home}/.a/skills", whole = true },
+        ".b/skills",
+    ] },
+]
+```
+
+Here `~/.a/skills` is one link to `shared/skills`, and `~/.b/skills` is a real directory with a
+link for each file, as before. `whole = false`, or no `whole`, is the same as a string, and a
+single table (`to = { to = "...", whole = true }`) works like a single string. `whole` is for
+directories: an entry whose path is a file is refused when the manifest is read. One link
+covers everything in the directory, so nothing in it can be placed or left out on its own. An
+entry inside it, an `ignore` pattern that matches something in it, or a `[render]` template,
+`[encrypted]` file or `[merge]` source in it is refused when the manifest is read, naming the
+path, and so is another entry whose place is inside the whole place. Whatever is added to the
+directory shows through the link without another `apply`.
+
+A whole place is looked at like a file's place: missing is linked, a link to somewhere else
+is relinked, a file in the way is moved aside, and a symlink above it is replaced by a real
+directory. A real directory in the way is where the last apply's file-by-file links are. If
+the state records every file in it, `apply` prunes those links, removes the directories left
+empty and places the link (`--dry-run` shows the `prune` and `migrate` lines first). If
+something else is in it, such as a file another tool wrote, `apply` changes nothing and names
+what is there, since it does not move or delete a directory's contents; move them out, or go
+back to placing the directory file by file. Going from `whole` back to a string removes the
+link, makes a real directory and links the files. The state records which places are whole;
+`diff`, `list`, `--dry-run` and `prune` lines mark them with `(whole)`, and `prune` treats one
+as a single link. sennit 0.25 and earlier refuse a manifest that uses a table in `to`, and
+read a state that records a whole place as a corrupt one.
 
 `packages.toml` sits beside `sennit.toml` and is required by `check`, `verify`, `audit`
 and `sync`; `apply` does not read it. What was linked is recorded in
