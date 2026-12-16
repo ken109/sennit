@@ -26,18 +26,73 @@ pub struct State {
     pub merged: Vec<String>,
     /// `links` のうち、$HOME の同じパスだけには置かなかったもの: リポジトリ内のパス -> 配置先。
     ///
-    /// `[link]` の `to` で置いたもの。`to` が配列なら、置いた場所の全部。
+    /// `[link]` の `to` で置いたもの。`to` が配列なら、置いた場所の全部。丸ごと置いた場所は
+    /// 表で載る。
     /// 載っていなければ `$HOME/<パス>` に置いたとみなす
     /// (これを知らない版が書いた記録も同じに読める)。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub placed: std::collections::BTreeMap<PathBuf, Dests>,
 }
 
+/// 置いた場所 1 か所。
+///
+/// ファイルごとに置いた場所は文字列で書く。`whole` の無かった版の記録と同じ形のまま
+/// 読み書きできる。丸ごと置いた場所は `{"path": ..., "whole": true}` の表で書き、
+/// それを知らない版は記録が壊れていると読む(古い版が丸ごとのリンクを 1 つ
+/// のファイルとして扱って記録を書き換えないように)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dest {
+    pub path: PathBuf,
+    /// ディレクトリを 1 本の symlink で置いた場所
+    pub whole: bool,
+}
+
+impl Dest {
+    pub fn new(path: PathBuf, whole: bool) -> Self {
+        Dest { path, whole }
+    }
+
+    /// ファイルごとに置いた場所
+    pub fn plain(path: PathBuf) -> Self {
+        Dest::new(path, false)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum DestRepr {
+    Plain(PathBuf),
+    Whole { path: PathBuf, whole: bool },
+}
+
+impl Serialize for Dest {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.whole {
+            DestRepr::Whole {
+                path: self.path.clone(),
+                whole: true,
+            }
+        } else {
+            DestRepr::Plain(self.path.clone())
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Dest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match DestRepr::deserialize(d)? {
+            DestRepr::Plain(path) => Dest::plain(path),
+            DestRepr::Whole { path, whole } => Dest::new(path, whole),
+        })
+    }
+}
+
 /// 1 つのパスを置いた場所の一覧。
 ///
-/// 1 か所なら文字列で書く。`to` が配列でなかった版の記録と同じ形のまま読み書きできる。
+/// 1 か所なら 1 つだけで書く。`to` が配列でなかった版の記録と同じ形のまま読み書きできる。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dests(pub Vec<PathBuf>);
+pub struct Dests(pub Vec<Dest>);
 
 impl Serialize for Dests {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -53,8 +108,8 @@ impl<'de> Deserialize<'de> for Dests {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum OneOrMany {
-            One(PathBuf),
-            Many(Vec<PathBuf>),
+            One(Dest),
+            Many(Vec<Dest>),
         }
         Ok(Dests(match OneOrMany::deserialize(d)? {
             OneOrMany::One(p) => vec![p],
@@ -113,11 +168,11 @@ impl State {
     }
 
     /// 前回そのパスを置いた場所。
-    pub fn placed_at(&self, home: &Path, rel: &Path) -> Vec<PathBuf> {
+    pub fn placed_at(&self, home: &Path, rel: &Path) -> Vec<Dest> {
         self.placed
             .get(rel)
             .map(|d| d.0.clone())
-            .unwrap_or_else(|| vec![home.join(rel)])
+            .unwrap_or_else(|| vec![Dest::plain(home.join(rel))])
     }
 
     /// 前回張った場所のうち、今回は張らない場所: (リポジトリ内のパス, 前回の配置先)。
@@ -128,11 +183,7 @@ impl State {
     /// 今回の項目のどれかが同じ場所に置くなら stale ではない(改名・入れ替え・
     /// 平の項目を外して `to` で同じ場所へ置き直す)。そこは張り替えの対象で、
     /// 先に prune すると、張り替えが消えたリンクを外しにいって落ちる。
-    pub fn stale_dests(
-        &self,
-        home: &Path,
-        current: &[(PathBuf, PathBuf)],
-    ) -> Vec<(PathBuf, PathBuf)> {
+    pub fn stale_dests(&self, home: &Path, current: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, Dest)> {
         self.links
             .iter()
             .flat_map(|old| {
@@ -143,7 +194,7 @@ impl State {
             .filter(|(_, was)| {
                 !current
                     .iter()
-                    .any(|(_, dest)| crate::platform::same_path(dest, was))
+                    .any(|(_, dest)| crate::platform::same_path(dest, &was.path))
             })
             .collect()
     }
@@ -167,7 +218,7 @@ mod tests {
         };
         assert_eq!(
             st.stale_dests(&home, &at(&["a"])),
-            vec![(PathBuf::from("b"), home.join("b"))]
+            vec![(PathBuf::from("b"), Dest::plain(home.join("b")))]
         );
         assert!(st.stale_dests(&home, &at(&["a", "b"])).is_empty());
     }
@@ -180,15 +231,17 @@ mod tests {
             links: vec![PathBuf::from("a"), PathBuf::from("b")],
             ..Default::default()
         };
-        st.placed
-            .insert(PathBuf::from("b"), Dests(vec![PathBuf::from("/docs/b")]));
+        st.placed.insert(
+            PathBuf::from("b"),
+            Dests(vec![Dest::plain("/docs/b".into())]),
+        );
         let now = vec![
             (PathBuf::from("a"), PathBuf::from("/h/a")),
             (PathBuf::from("b"), PathBuf::from("/onedrive/b")),
         ];
         assert_eq!(
             st.stale_dests(&home, &now),
-            vec![(PathBuf::from("b"), PathBuf::from("/docs/b"))]
+            vec![(PathBuf::from("b"), Dest::plain("/docs/b".into()))]
         );
         // 置き場所が同じなら stale ではない
         let same = vec![
@@ -200,7 +253,7 @@ mod tests {
         let reused = vec![(PathBuf::from("c"), PathBuf::from("/docs/b"))];
         assert_eq!(
             st.stale_dests(&home, &reused),
-            vec![(PathBuf::from("a"), PathBuf::from("/h/a"))]
+            vec![(PathBuf::from("a"), Dest::plain("/h/a".into()))]
         );
     }
 
@@ -214,15 +267,45 @@ mod tests {
         let home = Path::new("/h");
         assert_eq!(
             st.placed_at(home, Path::new("a")),
-            vec![PathBuf::from("/docs/a")]
+            vec![Dest::plain("/docs/a".into())]
         );
         assert_eq!(
             st.placed_at(home, Path::new("b")),
-            vec![PathBuf::from("/x/b"), PathBuf::from("/y/b")]
+            vec![Dest::plain("/x/b".into()), Dest::plain("/y/b".into())]
         );
         let text = serde_json::to_string(&st).unwrap();
         assert!(text.contains(r#""a":"/docs/a""#), "{text}");
         assert!(text.contains(r#""b":["/x/b","/y/b"]"#), "{text}");
+    }
+
+    /// 丸ごと置いた場所は表で書き、読み戻せる。ファイルごとの場所は文字列のまま。
+    #[test]
+    fn a_whole_place_is_recorded_as_a_table() {
+        let st: State = serde_json::from_str(
+            r#"{"links":["d","e"],"placed":{"d":[{"path":"/h/d","whole":true},"/h/.x/d"],"e":{"path":"/h/e","whole":true}}}"#,
+        )
+        .unwrap();
+        let home = Path::new("/h");
+        assert_eq!(
+            st.placed_at(home, Path::new("d")),
+            vec![
+                Dest::new("/h/d".into(), true),
+                Dest::plain("/h/.x/d".into())
+            ]
+        );
+        assert_eq!(
+            st.placed_at(home, Path::new("e")),
+            vec![Dest::new("/h/e".into(), true)]
+        );
+        let text = serde_json::to_string(&st).unwrap();
+        assert!(
+            text.contains(r#""d":[{"path":"/h/d","whole":true},"/h/.x/d"]"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""e":{"path":"/h/e","whole":true}"#),
+            "{text}"
+        );
     }
 
     /// 複数の置き先のうち、配列から消えたものだけが stale。
@@ -235,12 +318,12 @@ mod tests {
         };
         st.placed.insert(
             PathBuf::from("a"),
-            Dests(vec![PathBuf::from("/h/a"), PathBuf::from("/x/a")]),
+            Dests(vec![Dest::plain("/h/a".into()), Dest::plain("/x/a".into())]),
         );
         let now = vec![(PathBuf::from("a"), PathBuf::from("/h/a"))];
         assert_eq!(
             st.stale_dests(&home, &now),
-            vec![(PathBuf::from("a"), PathBuf::from("/x/a"))]
+            vec![(PathBuf::from("a"), Dest::plain("/x/a".into()))]
         );
     }
 
@@ -251,7 +334,7 @@ mod tests {
         assert!(st.placed.is_empty());
         assert_eq!(
             st.placed_at(Path::new("/h"), Path::new("a")),
-            vec![PathBuf::from("/h/a")]
+            vec![Dest::plain("/h/a".into())]
         );
         // 空なら書き出さない。旧い版の読む形が変わらない
         assert!(!serde_json::to_string(&st).unwrap().contains("placed"));

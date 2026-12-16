@@ -676,6 +676,37 @@ fn enforce_modes(root: &Path, home: &Path, manifest: &Manifest, preview: bool) -
     Ok(fixed)
 }
 
+/// 前回の記録にあり、今回は置かない symlink。
+struct StaleLink<'a> {
+    /// 表示用の名前
+    shown: String,
+    dest: &'a Path,
+    /// リポジトリの中を指す、自分が張ったリンク。そうでなければ触らない
+    ours: bool,
+}
+
+/// 丸ごと置く場所のディレクトリに残るもの。何が残っているかを言って止める。
+fn describe_leftovers(e: &plan::Entry, left: &[PathBuf]) -> String {
+    const SHOWN: usize = 5;
+    let names: Vec<String> = left
+        .iter()
+        .take(SHOWN)
+        .map(|p| p.strip_prefix(&e.dest).unwrap_or(p).display().to_string())
+        .collect();
+    let more = match left.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "`{}` is placed whole, but {} is a directory that still holds {}{more}, which sennit did \
+         not place; sennit does not move or delete them. Move them out, or place the directory \
+         file by file",
+        e.rel.display(),
+        e.dest.display(),
+        names.join(", ")
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply(
     plan: &Plan,
@@ -784,8 +815,9 @@ fn apply(
         .iter()
         .map(|e| plan::resolved_place(&e.dest))
         .collect();
+    let mut stale_links: Vec<StaleLink> = Vec::new();
     for (rel, dest) in &stale {
-        let Ok(meta) = std::fs::symlink_metadata(dest) else {
+        let Ok(meta) = std::fs::symlink_metadata(&dest.path) else {
             continue;
         };
         if !meta.file_type().is_symlink() {
@@ -793,30 +825,55 @@ fn apply(
         }
         // 途中の symlink 経由で、今回張る場所と同じ実体なら、消すと今回の分まで消える
         // (置き先どうしが別名の間で `to` を動かしたとき)
-        let was = plan::resolved_place(dest);
+        let was = plan::resolved_place(&dest.path);
         if now_resolved.iter().any(|r| platform::same_path(r, &was)) {
             continue;
         }
         // 置き先が複数あるパスは、どの置き先かも出す
-        let shown = if previous.placed_at(home, rel).len() > 1
+        let mut shown = if previous.placed_at(home, rel).len() > 1
             || plan.entries.iter().any(|e| &e.rel == rel)
         {
-            format!("{} -> {}", rel.display(), dest.display())
+            format!("{} -> {}", rel.display(), dest.path.display())
         } else {
             rel.display().to_string()
         };
-        if !plan::link_into_repo(root, dest) {
+        if dest.whole {
+            shown.push_str("  (whole)");
+        }
+        stale_links.push(StaleLink {
+            shown,
+            dest: dest.path.as_path(),
+            ours: plan::link_into_repo(root, &dest.path),
+        });
+    }
+
+    // 丸ごと置く場所に、前回ファイルごとに置いたリンクの入ったディレクトリが居るとき、
+    // 外すのは前回のリンクだけ。ほかに残るものがあれば、何も外さないうちに止まる
+    let pruned_here: Vec<&Path> = stale_links
+        .iter()
+        .filter(|l| l.ours)
+        .map(|l| l.dest)
+        .collect();
+    for e in changes.iter().filter(|e| e.state == State::Directory) {
+        let left = plan::leftovers(&e.dest, &pruned_here)?;
+        if !left.is_empty() {
+            bail!("{}", describe_leftovers(e, &left));
+        }
+    }
+
+    for link in &stale_links {
+        if !link.ours {
             println!(
                 "  {:>8}  {}  (points outside the repository; left alone)",
-                "keep", shown
+                "keep", link.shown
             );
             continue;
         }
-        println!("  {:>8}  {}", "prune", shown);
+        println!("  {:>8}  {}", "prune", link.shown);
         pruned += 1;
         if !dry_run {
-            platform::remove_link(dest)
-                .with_context(|| format!("failed to remove {}", dest.display()))?;
+            platform::remove_link(link.dest)
+                .with_context(|| format!("failed to remove {}", link.dest.display()))?;
         }
     }
 
@@ -836,6 +893,7 @@ fn apply(
                 }
             }
             State::Ancestor { .. } => "relink-parent",
+            State::Directory => "migrate",
             State::Linked => unreachable!(),
         };
         println!("  {:>8}  {}", verb, plan.label(e));
@@ -1258,6 +1316,11 @@ fn remove_dest(dest: &Path, state: &State, backup: bool) -> Result<Option<PathBu
         State::Missing | State::Linked => Ok(None),
         // 祖先の symlink は apply が先に実ディレクトリへ替えてある
         State::Ancestor { .. } => Ok(None),
+        // 前回のリンクは prune 済み。残っているのは空のディレクトリだけ
+        State::Directory => {
+            remove_emptied_dir(dest)?;
+            Ok(None)
+        }
         // 別の場所を指す symlink は、それ自体に中身が無いので消してよい
         State::Wrong { .. } => {
             platform::remove_link(dest)
@@ -1295,6 +1358,18 @@ fn remove_dest(dest: &Path, state: &State, backup: bool) -> Result<Option<PathBu
             Ok(None)
         }
     }
+}
+
+/// ファイルごとのリンクを prune して空になったディレクトリを、下から消す。
+///
+/// `remove_dir` は空でなければ失敗するので、何か残っていれば消さずに落ちる。
+fn remove_emptied_dir(dir: &Path) -> Result<()> {
+    for e in walkdir::WalkDir::new(dir).contents_first(true) {
+        let e = e.with_context(|| format!("failed to read {}", dir.display()))?;
+        std::fs::remove_dir(e.path())
+            .with_context(|| format!("failed to remove {}", e.path().display()))?;
+    }
+    Ok(())
 }
 
 /// 退避先。既にあれば連番を足して、退避で退避を潰さないようにする。
@@ -1359,6 +1434,11 @@ fn print_diff(plan: &Plan, merges: &[merge::Planned], env: &merge::Env) {
                 plan.label(e),
                 link.display()
             ),
+            State::Directory => println!(
+                "\x1b[33m~\x1b[0m {}  (a directory; the links sennit placed in it are \
+                 replaced by this one)",
+                plan.label(e)
+            ),
             State::Linked => {}
         }
     }
@@ -1405,18 +1485,21 @@ fn print_list(
         let mark = match e.state {
             State::Linked => "\x1b[32mok\x1b[0m",
             State::Missing => "\x1b[33m--\x1b[0m",
-            State::Wrong { .. } | State::Ancestor { .. } => "\x1b[33m~~\x1b[0m",
+            State::Wrong { .. } | State::Ancestor { .. } | State::Directory => "\x1b[33m~~\x1b[0m",
             State::Occupied => "\x1b[31m!!\x1b[0m",
         };
         let note = match &e.state {
             State::Ancestor { link } => format!("  (relink-parent: {})", link.display()),
+            State::Directory => "  (a directory; replaced by this link)".to_string(),
             _ => String::new(),
         };
+        let whole = if e.whole { "  (whole)" } else { "" };
         println!(
-            "{}  {:<width$}  -> {}{}",
+            "{}  {:<width$}  -> {}{}{}",
             mark,
             e.rel.display(),
             e.dest.display(),
+            whole,
             note,
             width = width
         );

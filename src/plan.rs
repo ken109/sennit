@@ -14,6 +14,8 @@ pub struct Entry {
     /// dest = base.join(under)。base は $HOME か、`to` が名指した既知のフォルダ
     pub base: PathBuf,
     pub under: PathBuf,
+    /// `rel` はディレクトリで、dest はそれを指す 1 本の symlink。false ならファイル 1 つ
+    pub whole: bool,
     pub state: State,
 }
 
@@ -34,6 +36,12 @@ pub enum State {
     /// ファイルを退避するか、自分自身を指すリンクを作る。祖先の symlink だけを
     /// 外して実ディレクトリにし、その下に 1 ファイルずつ張り直す。
     Ancestor { link: PathBuf },
+    /// 丸ごと置く場所に、本物のディレクトリが居る。
+    ///
+    /// 前の apply がファイル 1 つずつ置いたものが入っているなら、それを prune して空に
+    /// なった分を消してから張る。sennit が置いたのではないものが残るなら、ほかの
+    /// 実体が邪魔をしているのと同じで、何も動かさずに止まる。
+    Directory,
 }
 
 impl State {
@@ -53,7 +61,8 @@ impl Plan {
     ///
     /// ディレクトリはその下のファイル単位で symlink する。ディレクトリごと
     /// symlink すると、他のツールがそこへ書き込んだファイルまでリポジトリに
-    /// 現れてしまうため。
+    /// 現れてしまうため。`to` で `whole` と書いた場所だけは、ディレクトリそのものを
+    /// 1 本の symlink で置く。
     pub fn build(root: &Path, dirs: &Dirs, manifest: &Manifest) -> Result<Self> {
         let mut entries = Vec::new();
         let tops = manifest.tops(dirs)?;
@@ -74,9 +83,29 @@ impl Plan {
             }
 
             if abs.is_file() {
-                Self::push(&mut entries, root, dirs, &tops, manifest, Path::new(target))?;
+                Self::push(
+                    &mut entries,
+                    root,
+                    dirs,
+                    &tops,
+                    manifest,
+                    Path::new(target),
+                    false,
+                )?;
                 continue;
             }
+
+            // 丸ごと置く場所があれば、ディレクトリそのものを 1 本のリンクとして足す。
+            // 下のファイルには、ファイルごとに置く場所の分だけが足される
+            Self::push(
+                &mut entries,
+                root,
+                dirs,
+                &tops,
+                manifest,
+                Path::new(target),
+                true,
+            )?;
 
             // 読めなかったディレクトリを黙って飛ばさない。飛ばすとその下の
             // パスが「今回の対象」から丸ごと落ち、apply は前回の記録と
@@ -100,7 +129,7 @@ impl Plan {
                     .path()
                     .strip_prefix(root)
                     .context("path escaped repository root")?;
-                Self::push(&mut entries, root, dirs, &tops, manifest, rel)?;
+                Self::push(&mut entries, root, dirs, &tops, manifest, rel, false)?;
             }
         }
 
@@ -126,13 +155,15 @@ impl Plan {
             }) {
                 continue;
             }
-            Self::push(&mut entries, root, dirs, &tops, manifest, rel)?;
+            Self::push(&mut entries, root, dirs, &tops, manifest, rel, false)?;
         }
 
         entries.sort_by(|a, b| a.rel.cmp(&b.rel));
         Ok(Plan { entries, tops })
     }
 
+    /// `rel` を置き先へ置く項目を足す。`whole` なら `rel` はディレクトリで、丸ごと置く
+    /// 場所だけを足す。そうでなければファイルで、ファイルごとに置く場所だけを足す。
     fn push(
         entries: &mut Vec<Entry>,
         root: &Path,
@@ -140,6 +171,7 @@ impl Plan {
         tops: &[(PathBuf, PathBuf)],
         manifest: &Manifest,
         rel: &Path,
+        whole: bool,
     ) -> Result<()> {
         // [link] の対象が重なっていると同じパスが二度入り、二度目の
         // symlink が EEXIST で落ちる。diff も --dry-run も何も言わないまま、
@@ -153,15 +185,14 @@ impl Plan {
         // $HOME に置かれる。[render] の入力は自明に対象外なので自動で外す。
         //
         // [merge] の入力も同じ。共有設定そのものを $HOME に出す理由が無い。
-        if manifest.is_template(rel)
-            || manifest.is_foreign_output(rel)
-            || manifest.is_ciphertext(rel)
-            || manifest.is_merge_source(rel)
-            || manifest.is_ignored(rel)
-        {
+        if manifest.is_unlinked(rel) {
             return Ok(());
         }
-        for place in manifest.placements(dirs, rel)? {
+        for place in manifest
+            .placements(dirs, rel)?
+            .into_iter()
+            .filter(|p| p.whole == whole)
+        {
             Self::push_at(entries, root, dirs, tops, manifest, rel, place)?;
         }
         Ok(())
@@ -225,9 +256,33 @@ impl Plan {
                 dest.display()
             );
         }
+        // 丸ごと置く場所と、その下に置く場所は両立しない。下に置くと、リポジトリの
+        // ディレクトリへ書くことになり、祖先のリンクとして外されもする
+        if let Some(other) = entries.iter().find(|e| {
+            (e.whole && crate::platform::path_starts_with(&dest, &e.dest))
+                || (place.whole && crate::platform::path_starts_with(&e.dest, &dest))
+        }) {
+            let (outer, inner) = if other.whole {
+                (other.rel.as_path(), rel)
+            } else {
+                (rel, other.rel.as_path())
+            };
+            anyhow::bail!(
+                "`{}` is placed whole, and `{}` is placed inside it ({} and {}); \
+                 one link covers everything in it. Place one of them elsewhere",
+                outer.display(),
+                inner.display(),
+                other.dest.display(),
+                dest.display()
+            );
+        }
         let state = match ancestor_link(root, &place.base, &place.under, tops) {
             Some(link) => State::Ancestor { link },
-            None => inspect(&src, &dest),
+            // 丸ごと置くなら、そこに居るディレクトリは邪魔ではなく移行の対象
+            None => match inspect(&src, &dest) {
+                State::Occupied if place.whole && is_real_dir(&dest) => State::Directory,
+                state => state,
+            },
         };
         // 同じパスの置き先どうしが、途中の symlink 経由で同じ実体を指していないか。
         // 文字では別の場所でも、1 つ目を張ると 2 つ目はもうそこに在って EEXIST で落ち、
@@ -252,9 +307,7 @@ impl Plan {
         // 置くのはファイル。そこに実ディレクトリがあるなら、退避も削除もしない。
         // ディレクトリごと退避すると、中のほかの設定(~/.config 全体など)まで
         // 巻き込む。`to` の書き損じ(`{ path = "starship.toml", to = ".config" }`)で起きる
-        if state == State::Occupied
-            && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_dir())
-        {
+        if state == State::Occupied && is_real_dir(&dest) {
             anyhow::bail!(
                 "`{}` is a file, but {} is a directory; sennit does not move a directory \
                  aside to put a file there. Check the declaration, or move the directory yourself",
@@ -268,6 +321,7 @@ impl Plan {
             dest,
             base: place.base,
             under: place.under,
+            whole: place.whole,
             state,
         });
         Ok(())
@@ -275,7 +329,10 @@ impl Plan {
 
     /// 表示用の名前。置き先が複数あるパスは、どの置き先かも添える。
     pub fn label(&self, e: &Entry) -> String {
-        if self.entries.iter().filter(|o| o.rel == e.rel).count() > 1 {
+        if e.whole {
+            // 丸ごとの 1 本は、パスだけでは下のファイルと紛れる
+            format!("{} -> {}  (whole)", e.rel.display(), e.dest.display())
+        } else if self.entries.iter().filter(|o| o.rel == e.rel).count() > 1 {
             format!("{} -> {}", e.rel.display(), e.dest.display())
         } else {
             e.rel.display().to_string()
@@ -298,14 +355,16 @@ impl Plan {
         &self,
         home: &Path,
     ) -> std::collections::BTreeMap<PathBuf, crate::state::Dests> {
-        let mut out: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> =
+        let mut out: std::collections::BTreeMap<PathBuf, Vec<crate::state::Dest>> =
             std::collections::BTreeMap::new();
         for e in &self.entries {
-            out.entry(e.rel.clone()).or_default().push(e.dest.clone());
+            out.entry(e.rel.clone())
+                .or_default()
+                .push(crate::state::Dest::new(e.dest.clone(), e.whole));
         }
         out.into_iter()
             .filter(|(rel, dests)| {
-                !matches!(dests.as_slice(), [d] if crate::platform::same_path(d, &home.join(rel)))
+                !matches!(dests.as_slice(), [d] if !d.whole && crate::platform::same_path(&d.path, &home.join(rel)))
             })
             .map(|(rel, dests)| (rel, crate::state::Dests(dests)))
             .collect()
@@ -473,6 +532,31 @@ pub fn repo_ancestor_link(root: &Path, home: &Path, rel: &Path) -> Option<PathBu
     first_symlink(home, rel).filter(|l| link_into_repo(root, l))
 }
 
+/// 丸ごと置く場所の実ディレクトリに居る、`pruned` のリンク以外のもの。
+///
+/// `pruned` は、これから外す前回のリンク。外し終わったあとに呼んでも同じ答えになる
+/// (外したものは居ないので、`pruned` に載っていても居なくても数えない)。
+/// ディレクトリそのものは数えない: 空になれば消せる。
+pub fn leftovers(dir: &Path, pruned: &[&Path]) -> Result<Vec<PathBuf>> {
+    let mut left = Vec::new();
+    for e in WalkDir::new(dir) {
+        let e = e.with_context(|| format!("failed to read {}", dir.display()))?;
+        if !e.file_type().is_dir()
+            && !pruned
+                .iter()
+                .any(|p| crate::platform::same_path(p, e.path()))
+        {
+            left.push(e.path().to_path_buf());
+        }
+    }
+    Ok(left)
+}
+
+/// 実ディレクトリか。symlink は辿らない。
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
 /// dest の現状を分類する。symlink_metadata なので、リンク先の有無に
 /// 引きずられずリンクそのものを見る。
 fn inspect(src: &Path, dest: &Path) -> State {
@@ -546,6 +630,30 @@ mod tests {
         std::fs::remove_file(&src).unwrap();
 
         assert_eq!(inspect(&src, &dest), State::Linked);
+    }
+
+    /// Only what is not a directory and not in the list of links being pruned is left.
+    #[test]
+    fn leftovers_are_what_the_pruned_links_do_not_account_for() {
+        let d = scratch("leftovers");
+        let dir = d.join("skills");
+        write(&d.join("elsewhere"), "x");
+        std::fs::create_dir_all(dir.join("empty/deeper")).unwrap();
+        symlink(d.join("elsewhere"), dir.join("a")).unwrap();
+        symlink(d.join("elsewhere"), dir.join("empty/b")).unwrap();
+        write(&dir.join("empty/deeper/mine.txt"), "mine");
+
+        let a = dir.join("a");
+        let b = dir.join("empty/b");
+        assert_eq!(
+            leftovers(&dir, &[a.as_path(), b.as_path()]).unwrap(),
+            vec![dir.join("empty/deeper/mine.txt")]
+        );
+        assert_eq!(leftovers(&dir, &[a.as_path()]).unwrap().len(), 2);
+        // the directory itself, and nothing in it, is nothing
+        std::fs::remove_dir_all(dir.join("empty")).unwrap();
+        std::fs::remove_file(&a).unwrap();
+        assert!(leftovers(&dir, &[]).unwrap().is_empty());
     }
 
     fn manifest_from(toml: &str) -> Manifest {

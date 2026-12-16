@@ -205,7 +205,7 @@ impl<'a> Env<'a> {
         let pending = previous
             .stale_dests(home, &plan.dests())
             .into_iter()
-            .map(|(_, dest)| dest)
+            .map(|(_, dest)| dest.path)
             .filter(|dest| {
                 std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink())
                     && plan::link_into_repo(root, dest)
