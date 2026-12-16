@@ -153,15 +153,57 @@ pub struct Target {
     pub path: String,
     /// 配置先。$HOME からの相対か、`{appdata}/herdr` のように既知のフォルダから。
     /// 配列なら、そのすべての場所に置く。空の配列は読み込みで断る。
-    pub to: Option<Vec<String>>,
+    pub to: Option<Vec<ToPlace>>,
+}
+
+/// `to` の 1 か所。文字列か、`{ to = "...", whole = true }` の表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToPlace {
+    pub to: String,
+    /// ディレクトリを、ファイル 1 つずつではなく 1 本の symlink で置く
+    pub whole: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToPlaceTable {
+    pub to: String,
+    #[serde(default)]
+    pub whole: bool,
+}
+
+impl crate::de::ShortOrTable for ToPlace {
+    type Short = String;
+    type Table = ToPlaceTable;
+    const EXPECTING: &'static str = "a place, or a table with `to` and `whole`";
+    fn short(s: String) -> Self {
+        ToPlace {
+            to: s,
+            whole: false,
+        }
+    }
+    fn table(t: ToPlaceTable) -> Self {
+        ToPlace {
+            to: t.to,
+            whole: t.whole,
+        }
+    }
+}
+crate::short_or_table!(ToPlace);
+
+fn places<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ToPlace>, D::Error> {
+    crate::de::one_or_list(
+        d,
+        "a place, a table with `to` and `whole`, or an array of them",
+    )
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetTable {
     pub path: String,
-    #[serde(deserialize_with = "crate::de::string_or_list")]
-    pub to: Vec<String>,
+    #[serde(deserialize_with = "places")]
+    pub to: Vec<ToPlace>,
 }
 
 impl crate::de::ShortOrTable for Target {
@@ -234,6 +276,8 @@ pub fn split_to(to: &str) -> (Option<&str>, &str) {
 pub struct Placement {
     pub base: PathBuf,
     pub under: PathBuf,
+    /// ディレクトリを 1 本の symlink で置く場所。`false` ならファイル 1 つずつ
+    pub whole: bool,
 }
 
 /// `[link] ignore`。全 OS 共通の配列か、`[link.ignore]` の OS ごとの表。
@@ -310,8 +354,73 @@ impl Manifest {
         let m: Manifest = toml::from_str(&text)
             .with_context(|| format!("failed to parse manifest: {}", path.display()))?;
         m.validate()
+            .and_then(|()| m.validate_whole(path.parent().unwrap_or(Path::new(""))))
             .with_context(|| format!("invalid manifest: {}", path.display()))?;
         Ok(m)
+    }
+
+    /// 全 OS の一覧の項目。
+    fn all_targets(&self) -> impl Iterator<Item = &Target> {
+        self.link
+            .common
+            .iter()
+            .chain(&self.link.darwin)
+            .chain(&self.link.linux)
+            .chain(&self.link.windows)
+    }
+
+    /// 丸ごと(`whole`)置く項目の検査。リポジトリの実体を見るので `validate` とは別。
+    ///
+    /// 丸ごとの置き場所の下は 1 本のリンクで、その中の一部だけを別に置いたり
+    /// 外したりできない。黙って無視せず、どちらかを消すよう断る。
+    fn validate_whole(&self, root: &Path) -> Result<()> {
+        for t in self.all_targets() {
+            let Some(place) = t.to.iter().flatten().find(|p| p.whole) else {
+                continue;
+            };
+            let abs = root.join(&t.path);
+            // 無いものは、この OS の checkout に無いだけかもしれない。置くときに飛ばす
+            let Ok(meta) = std::fs::metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                bail!(
+                    "link `{}` is placed whole at `{}`, but it is a file; `whole` links a directory",
+                    t.path,
+                    place.to
+                );
+            }
+            if let Some(inner) = self.all_targets().find(|o| {
+                Path::new(&o.path) != Path::new(&t.path) && Path::new(&o.path).starts_with(&t.path)
+            }) {
+                bail!(
+                    "link `{}` is inside `{}`, which is placed whole at `{}`; one link covers \
+                     everything in it, so nothing inside can be placed on its own. Remove one of them",
+                    inner.path,
+                    t.path,
+                    place.to
+                );
+            }
+            for e in walkdir::WalkDir::new(&abs) {
+                let e = e.with_context(|| format!("failed to read {}", abs.display()))?;
+                let rel = e
+                    .path()
+                    .strip_prefix(root)
+                    .context("path escaped repository root")?;
+                if self.is_unlinked(rel) {
+                    bail!(
+                        "`{}` is inside `{}`, which is placed whole at `{}`, but sennit leaves it out \
+                         of what it links (`ignore`, a [render] template, an [encrypted] file or a \
+                         [merge] source). One link would show it. Remove it from the directory or \
+                         from `ignore`, or place the directory file by file",
+                        rel.display(),
+                        t.path,
+                        place.to
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 宣言そのものの検査。配置を始める前に落とす。
@@ -333,7 +442,8 @@ impl Manifest {
                     );
                 }
                 let mut seen: Vec<(&str, PathBuf)> = Vec::new();
-                for to in tos {
+                for place in tos {
+                    let to = place.to.as_str();
                     checked_folder(&format!("link `{}`", t.path), to)?;
                     let (folder, rest) = split_to(to);
                     // 配置先が $HOME やフォルダそのものだと、ファイル 1 つを置くために
@@ -496,20 +606,12 @@ impl Manifest {
         }
         for out in &outs {
             let rel = Path::new(out);
-            if self
-                .link
-                .common
-                .iter()
-                .chain(&self.link.darwin)
-                .chain(&self.link.linux)
-                .chain(&self.link.windows)
-                .any(|t| {
-                    Path::new(&t.path) == rel
-                        || t.to
-                            .as_deref()
-                            .is_some_and(|tos| tos.iter().any(|to| default_place(to) == rel))
-                })
-            {
+            if self.all_targets().any(|t| {
+                Path::new(&t.path) == rel
+                    || t.to
+                        .as_deref()
+                        .is_some_and(|tos| tos.iter().any(|place| default_place(&place.to) == rel))
+            }) {
                 bail!("merge output `{out}` is also declared under [link]; sennit would both link and rewrite it");
             }
             if self.render.contains_key(*out) || self.encrypted.contains_key(*out) {
@@ -552,45 +654,55 @@ impl Manifest {
             return Ok(vec![Placement {
                 base: dirs.home.clone(),
                 under: rel.to_path_buf(),
+                whole: false,
             }]);
         };
         let below = rel.strip_prefix(&t.path).unwrap_or(Path::new(""));
         Ok(Self::bases_of(dirs, t)?
             .into_iter()
-            .map(|(base, top)| Placement {
+            .map(|(base, top, whole)| Placement {
                 base,
                 under: if below.as_os_str().is_empty() {
                     top
                 } else {
                     top.join(below)
                 },
+                whole,
             })
             .collect())
     }
 
-    /// 項目の配置先それぞれの、根と、そこからの相対パス(項目そのもの)。
-    fn bases_of(dirs: &crate::platform::Dirs, t: &Target) -> Result<Vec<(PathBuf, PathBuf)>> {
+    /// 項目の配置先それぞれの、根と、そこからの相対パス(項目そのもの)と、丸ごとか。
+    fn bases_of(dirs: &crate::platform::Dirs, t: &Target) -> Result<Vec<(PathBuf, PathBuf, bool)>> {
         let Some(tos) = t.to.as_deref() else {
-            return Ok(vec![(dirs.home.clone(), PathBuf::from(&t.path))]);
+            return Ok(vec![(dirs.home.clone(), PathBuf::from(&t.path), false)]);
         };
         tos.iter()
-            .map(|to| {
-                let (folder, rest) = split_to(to);
+            .map(|place| {
+                let (folder, rest) = split_to(&place.to);
                 let base = match folder {
                     Some(f) => dirs.known(f)?,
                     None => dirs.home.clone(),
                 };
-                Ok((base, PathBuf::from(rest)))
+                Ok((base, PathBuf::from(rest), place.whole))
             })
             .collect()
     }
 
     /// 現在の OS の各項目の (配置先の根, 根からの相対パス)。
     /// 祖先の symlink をどこまで張り替えるかの判断に使う。
+    ///
+    /// 丸ごと置く場所は含めない。その下にはファイルを置かないので、
+    /// 「トップレベルより深い祖先」を張り替える判断の基準にならない。
     pub fn tops(&self, dirs: &crate::platform::Dirs) -> Result<Vec<(PathBuf, PathBuf)>> {
         let mut tops = Vec::new();
         for t in self.targets_here() {
-            tops.extend(Self::bases_of(dirs, t)?);
+            tops.extend(
+                Self::bases_of(dirs, t)?
+                    .into_iter()
+                    .filter(|(_, _, whole)| !whole)
+                    .map(|(base, top, _)| (base, top)),
+            );
         }
         Ok(tops)
     }
@@ -649,6 +761,18 @@ impl Manifest {
             .and_then(|(_, m)| u32::from_str_radix(m, 8).ok())
     }
 
+    /// 配置の対象から外れるパスか。ファイルごとに置くとき、これらは置かれない。
+    ///
+    /// [render] の入力(未展開の `{{ }}` を $HOME に出さない)・別の OS 向けの生成物・
+    /// 暗号文・[merge] の入力・`ignore`。
+    pub fn is_unlinked(&self, rel: &Path) -> bool {
+        self.is_template(rel)
+            || self.is_foreign_output(rel)
+            || self.is_ciphertext(rel)
+            || self.is_merge_source(rel)
+            || self.is_ignored(rel)
+    }
+
     /// ignore に当たるか。パターンの書き方は `glob` モジュールを参照。
     ///
     /// - スラッシュを含む（`.claude/worktrees`, `**/node_modules`）: 根から
@@ -680,6 +804,89 @@ mod tests {
         let m = Manifest::load(&p);
         let _ = std::fs::remove_file(&p);
         m
+    }
+
+    fn places_of(toml: &str) -> Vec<(String, bool)> {
+        let m = load(toml).unwrap();
+        m.link.common[0]
+            .to
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.to, p.whole))
+            .collect()
+    }
+
+    /// `to` takes a string, a table, or an array of either.
+    #[test]
+    fn a_place_is_a_string_or_a_table_with_whole() {
+        let want = vec![("a".to_string(), true), ("b".to_string(), false)];
+        assert_eq!(
+            places_of(
+                "[link]\ncommon = [{ path = \"p\", to = [{ to = \"a\", whole = true }, \"b\"] }]\n"
+            ),
+            want
+        );
+        assert_eq!(
+            places_of("[link]\ncommon = [{ path = \"p\", to = { to = \"a\", whole = true } }]\n"),
+            vec![("a".to_string(), true)]
+        );
+        assert_eq!(
+            places_of("[link]\ncommon = [{ path = \"p\", to = [{ to = \"a\", whole = false }, { to = \"b\" }] }]\n"),
+            vec![("a".to_string(), false), ("b".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn a_misspelled_key_in_a_place_names_it() {
+        let e = load("[link]\ncommon = [{ path = \"p\", to = [{ to = \"a\", wohle = true }] }]\n")
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("wohle"), "{e:#}");
+    }
+
+    /// A whole place is checked against the repository: a file cannot be one, and
+    /// nothing inside the directory can be left out of it.
+    #[test]
+    fn whole_is_checked_against_what_is_in_the_directory() {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("sennit-whole-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(root.join("d/sub")).unwrap();
+        std::fs::write(root.join("d/a.conf"), "a").unwrap();
+        std::fs::write(root.join("f"), "f").unwrap();
+        let manifest = root.join("sennit.toml");
+        let read = |toml: &str| {
+            std::fs::write(&manifest, toml).unwrap();
+            Manifest::load(&manifest).map_err(|e| format!("{e:#}"))
+        };
+        let whole = "{ path = \"d\", to = { to = \"x\", whole = true } }";
+
+        assert!(read(&format!("[link]\ncommon = [{whole}]\n")).is_ok());
+        assert!(read(&format!("[link]\ncommon = [\"d/sub\", {whole}]\n"))
+            .unwrap_err()
+            .contains("`d/sub` is inside `d`"));
+        // a deeper entry in another list counts too
+        assert!(read(&format!(
+            "[link]\ncommon = [{whole}]\nlinux = [\"d/sub\"]\n"
+        ))
+        .unwrap_err()
+        .contains("is inside"));
+        assert!(read(&format!(
+            "[link]\ncommon = [{whole}]\nignore = [\"*.conf\"]\n"
+        ))
+        .unwrap_err()
+        .contains("d/a.conf"));
+        assert!(
+            read("[link]\ncommon = [{ path = \"f\", to = { to = \"x\", whole = true } }]\n")
+                .unwrap_err()
+                .contains("is a file")
+        );
+        // a path that is not in this checkout is not a reason to refuse
+        assert!(read(
+            "[link]\ncommon = [{ path = \"gone\", to = { to = \"x\", whole = true } }]\n"
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

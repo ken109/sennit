@@ -66,25 +66,41 @@ macro_rules! short_or_table {
     };
 }
 
-/// A string, or an array of strings, read as a list. For `#[serde(deserialize_with)]`.
-pub fn string_or_list<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    struct L;
+/// One value written in its short or table form, or an array of them, read as a list.
+/// For `#[serde(deserialize_with)]`.
+///
+/// `T` is read through `deserialize_any`, as [`short_or_table!`] makes it, so a string
+/// and a table are both accepted as an element.
+pub fn one_or_list<'de, D, T>(d: D, expecting: &'static str) -> Result<Vec<T>, D::Error>
+where
+    D: de::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    struct L<T>(&'static str, PhantomData<T>);
 
-    impl<'de> Visitor<'de> for L {
-        type Value = Vec<String>;
+    impl<'de, T: DeserializeOwned> Visitor<'de> for L<T> {
+        type Value = Vec<T>;
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a string, or an array of strings")
+            f.write_str(self.0)
         }
 
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Vec<String>, E> {
-            Ok(vec![v.to_string()])
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Vec<T>, E> {
+            T::deserialize(de::value::StrDeserializer::<E>::new(v)).map(|one| vec![one])
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Vec<String>, A::Error> {
-            Vec::<String>::deserialize(de::value::SeqAccessDeserializer::new(seq))
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Vec<T>, E> {
+            self.visit_str(&v)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Vec<T>, A::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map)).map(|one| vec![one])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Vec<T>, A::Error> {
+            Vec::<T>::deserialize(de::value::SeqAccessDeserializer::new(seq))
         }
     }
 
-    d.deserialize_any(L)
+    d.deserialize_any(L(expecting, PhantomData))
 }
